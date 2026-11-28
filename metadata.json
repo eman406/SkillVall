@@ -1,0 +1,6 @@
+{
+  "name": "SkillVal — Skill Beyond Words",
+  "description": "AI-powered structured written interview and competency assessment platform with transparent integrity monitoring and evidence-based recruiter reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
