@@ -6,12 +6,14 @@ export function IntegrityDisclaimer() {
       <Info className="w-5 h-5 text-brand-slate shrink-0 mt-0.5" />
       <p className="text-xs leading-relaxed text-brand-ink">
         <strong className="text-brand-slate">Human Review Required:</strong>{" "}
-        Integrity indicators record session-level browser events (such as pasting
-        into an answer field, switching away from the interview tab, or exiting
-        fullscreen). These indicators do not automatically classify a candidate
-        as dishonest—legitimate explanations include using assistive tools,
-        drafting in an accessible editor, or accidental focus changes. Always
-        review signals in context alongside the candidate&apos;s written answers.
+        Integrity indicators record observable session-level browser events
+        (such as copying or pasting text, switching browser tabs, losing window
+        focus, or exiting fullscreen, alongside start and submission
+        timestamps). They cannot observe external devices or activity outside
+        the browser and never automatically label a candidate as dishonest—legitimate
+        reasons include assistive tools, reference notes, or accidental focus
+        changes. Review these signals strictly as context alongside the
+        candidate&apos;s written responses.
       </p>
     </div>
   );

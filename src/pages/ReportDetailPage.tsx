@@ -55,10 +55,14 @@ interface ReportPayload {
     occurredAt: string;
   }>;
   integritySummary: {
+    copyCount: number;
     pasteCount: number;
     tabHiddenCount: number;
+    windowBlurCount: number;
     fullscreenExitCount: number;
+    indicatorCount: number;
     totalEvents: number;
+    neutralSummary: string[];
   };
   evaluation: {
     id: number;
@@ -80,9 +84,13 @@ interface ReportPayload {
 }
 
 const EVENT_LABELS: Record<string, string> = {
-  paste: "Paste detected in response field",
-  tab_hidden: "Switched away from interview tab",
+  session_started: "Interview session started",
+  session_submitted: "Interview responses submitted",
+  copy: "Clipboard copy action occurred",
+  paste: "Clipboard paste action occurred in response field",
+  tab_hidden: "Browser tab lost visibility",
   tab_visible: "Returned to interview tab",
+  window_blur: "Browser window lost focus",
   fullscreen_enter: "Entered fullscreen mode",
   fullscreen_exit: "Exited fullscreen mode",
 };
@@ -130,8 +138,8 @@ export function ReportDetailPage() {
       await loadReport();
       setMessage(
         useDemoMode
-          ? "Explicit Demo Mode evaluation completed."
-          : "AI evaluation updated."
+          ? "Demo Mode rubric evaluation completed."
+          : "AI competency evaluation updated."
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : "Evaluation failed");
@@ -161,8 +169,10 @@ export function ReportDetailPage() {
 
   if (loading) {
     return (
-      <div className="py-12 text-center text-sm text-brand-muted">
-        Loading assessment report...
+      <div className="space-y-6 max-w-5xl">
+        <div className="h-6 w-40 bg-brand-pale/60 rounded animate-pulse" />
+        <div className="h-32 bg-white border border-brand-sage/50 rounded-xl animate-pulse" />
+        <div className="h-64 bg-white border border-brand-sage/50 rounded-xl animate-pulse" />
       </div>
     );
   }
@@ -180,7 +190,6 @@ export function ReportDetailPage() {
   );
   const questionMap = new Map(data.questions.map((q) => [q.id, q]));
 
-  // Compute average competency category scores
   const evalItems = data.evaluation?.questionEvaluations || [];
   const avgCategory = (key: keyof RubricWeights) =>
     evalItems.length > 0
@@ -194,7 +203,7 @@ export function ReportDetailPage() {
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <Link
           to="/reports"
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-brand-slate hover:underline"
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-brand-slate hover:underline whitespace-nowrap shrink-0"
         >
           <ArrowLeft className="w-4 h-4" /> Back to Reports
         </Link>
@@ -206,7 +215,7 @@ export function ReportDetailPage() {
               type="button"
               onClick={() => runEvaluation(false)}
               disabled={evaluating}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${evaluating ? "animate-spin" : ""}`}
@@ -221,7 +230,7 @@ export function ReportDetailPage() {
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-slate text-white text-xs font-medium hover:bg-brand-slate/90 transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-slate text-white text-xs font-medium hover:bg-brand-slate/90 transition-colors whitespace-nowrap shrink-0"
           >
             <Printer className="w-3.5 h-3.5" />
             Print / Save PDF
@@ -238,9 +247,9 @@ export function ReportDetailPage() {
               type="button"
               onClick={() => runEvaluation(true)}
               disabled={evaluating}
-              className="px-3 py-1.5 rounded-lg bg-white border border-brand-sage text-brand-slate text-xs font-medium hover:bg-brand-ivory"
+              className="px-3.5 py-1.5 rounded-lg bg-white border border-brand-sage text-brand-slate text-xs font-medium hover:bg-brand-ivory transition-colors"
             >
-              Run Explicit Demo Mode Evaluation
+              Run Demo Mode Evaluation Instead
             </button>
           )}
         </div>
@@ -252,8 +261,8 @@ export function ReportDetailPage() {
         </div>
       )}
 
-      {/* Candidate Header & Overall Score */}
-      <div className="bg-white border border-brand-sage/60 rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-6">
+      {/* 1. Candidate Information & Overall Competency Score */}
+      <section className="bg-white border border-brand-sage/60 rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-6">
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-semibold text-brand-slate">
@@ -283,7 +292,7 @@ export function ReportDetailPage() {
             )}
             <span aria-hidden="true">·</span>
             <span>
-              Interview date:{" "}
+              Submitted{" "}
               {data.session.submittedAt
                 ? new Date(data.session.submittedAt).toLocaleString()
                 : "Not submitted"}
@@ -291,7 +300,7 @@ export function ReportDetailPage() {
           </div>
         </div>
 
-        <div className="shrink-0 bg-brand-ivory border border-brand-sage/70 rounded-xl px-6 py-4 text-center">
+        <div className="shrink-0 md:border-l md:border-brand-pale md:pl-8 text-left md:text-right">
           <div className="text-xs font-semibold text-brand-muted">
             Overall Competency Score
           </div>
@@ -300,19 +309,19 @@ export function ReportDetailPage() {
             <span className="text-base text-brand-muted font-normal">/100</span>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* AI Evaluation Summary & Rubric Breakdown */}
+      {/* 2. Competency Evaluation, Rubric Breakdown, Strengths & Weaknesses */}
       {data.evaluation ? (
-        <div className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-6">
+        <section className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-brand-pale pb-3">
             <h2 className="text-base font-semibold text-brand-slate">
-              Competency Evaluation &amp; Rubric Breakdown
+              Competency &amp; Technical Evaluation
             </h2>
             <span className="text-xs text-brand-muted font-mono">
               {data.evaluation.evaluationMode === "demo_mode"
-                ? "Explicit Demo Mode"
-                : `AI Model: ${data.evaluation.modelUsed}`}
+                ? "Demo Mode Evaluation"
+                : `Model: ${data.evaluation.modelUsed}`}
             </span>
           </div>
 
@@ -321,7 +330,7 @@ export function ReportDetailPage() {
           </p>
 
           {/* 4-column Rubric Category Breakdown */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-brand-pale border-t border-b border-brand-pale py-4">
             {[
               {
                 label: "Technical Accuracy",
@@ -344,28 +353,37 @@ export function ReportDetailPage() {
                   data.evaluation.rubricBreakdown.conceptualUnderstanding,
                 val: avgCategory("conceptualUnderstanding"),
               },
-            ].map((item) => (
+            ].map((item, idx) => (
               <div
                 key={item.label}
-                className="bg-brand-ivory/70 border border-brand-pale rounded-lg p-3.5"
+                className={`py-2 sm:py-0 ${
+                  idx === 0
+                    ? "sm:pr-4"
+                    : idx === 3
+                      ? "sm:pl-4"
+                      : "sm:px-4"
+                }`}
               >
                 <div className="text-xs text-brand-muted">
                   {item.label} ({item.weight}%)
                 </div>
-                <div className="text-xl font-semibold text-brand-slate font-mono tabular-nums mt-1">
-                  {item.val}/100
+                <div className="text-2xl font-semibold text-brand-slate font-mono tabular-nums mt-1">
+                  {item.val}
+                  <span className="text-xs text-brand-muted font-normal">
+                    /100
+                  </span>
                 </div>
               </div>
             ))}
           </div>
 
-          {/* Strengths & Improvements */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-brand-pale">
+          {/* Strengths & Areas for Improvement */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-brand-eucalyptus mb-2">
+              <h3 className="text-xs font-semibold text-brand-eucalyptus mb-2.5">
                 Observed Strengths
               </h3>
-              <ul className="space-y-1.5 text-sm text-brand-ink">
+              <ul className="space-y-2 text-sm text-brand-ink">
                 {data.evaluation.strengths.map((s, idx) => (
                   <li key={idx} className="flex items-start gap-2">
                     <CheckCircle2 className="w-4 h-4 text-brand-eucalyptus shrink-0 mt-0.5" />
@@ -376,10 +394,10 @@ export function ReportDetailPage() {
             </div>
 
             <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-brand-slate mb-2">
-                Areas for Improvement / Follow-up
+              <h3 className="text-xs font-semibold text-brand-slate mb-2.5">
+                Weaknesses &amp; Areas for Improvement
               </h3>
-              <ul className="space-y-1.5 text-sm text-brand-ink">
+              <ul className="space-y-2 text-sm text-brand-ink">
                 {data.evaluation.areasForImprovement.map((a, idx) => (
                   <li key={idx} className="flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 text-brand-slate shrink-0 mt-0.5" />
@@ -389,11 +407,11 @@ export function ReportDetailPage() {
               </ul>
             </div>
           </div>
-        </div>
+        </section>
       ) : (
-        <div className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-3">
+        <section className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-3">
           <h2 className="text-base font-semibold text-brand-slate">
-            AI Evaluation Pending
+            Competency Evaluation Pending
           </h2>
           <p className="text-sm text-brand-muted">
             {data.session.evaluationError
@@ -407,27 +425,27 @@ export function ReportDetailPage() {
                 type="button"
                 onClick={() => runEvaluation(false)}
                 disabled={evaluating}
-                className="px-4 py-2 rounded-lg bg-brand-slate text-white text-xs font-medium hover:bg-brand-slate/90"
+                className="px-4 py-2 rounded-lg bg-brand-slate text-white text-xs font-medium hover:bg-brand-slate/90 transition-colors"
               >
-                {evaluating ? "Evaluating..." : "Run Gemini AI Evaluation"}
+                {evaluating ? "Evaluating..." : "Run AI Evaluation"}
               </button>
               <button
                 type="button"
                 onClick={() => runEvaluation(true)}
                 disabled={evaluating}
-                className="px-4 py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale"
+                className="px-4 py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale transition-colors"
               >
-                Run Explicit Demo Mode Evaluation
+                Run Demo Mode Evaluation
               </button>
             </div>
           )}
-        </div>
+        </section>
       )}
 
-      {/* Question-by-Question Answers & Evidence */}
-      <div className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-6">
+      {/* 3. Question-by-Question Written Responses & Evidence */}
+      <section className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-6">
         <h2 className="text-base font-semibold text-brand-slate border-b border-brand-pale pb-3">
-          Written Responses &amp; Item Evaluations
+          Written Responses &amp; Evidence Citations
         </h2>
 
         {data.answers.length === 0 ? (
@@ -487,7 +505,9 @@ export function ReportDetailPage() {
                         <span>Completeness: {ev.completeness}</span>
                         <span>Conceptual: {ev.conceptualUnderstanding}</span>
                       </div>
-                      <p className="text-sm text-brand-ink">{ev.explanation}</p>
+                      <p className="text-sm text-brand-ink leading-relaxed">
+                        {ev.explanation}
+                      </p>
                       <p className="text-xs text-brand-muted italic">
                         Evidence cited: {ev.evidenceQuote}
                       </p>
@@ -498,57 +518,106 @@ export function ReportDetailPage() {
             })}
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Integrity Monitoring Timeline */}
-      <div className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-brand-pale pb-3">
-          <h2 className="text-base font-semibold text-brand-slate">
-            Session Integrity Indicators
-          </h2>
-          <div className="flex flex-wrap items-center gap-3 text-xs text-brand-muted font-mono tabular-nums">
-            <span>Paste events: {data.integritySummary.pasteCount}</span>
-            <span aria-hidden="true">·</span>
-            <span>Tab switches: {data.integritySummary.tabHiddenCount}</span>
-            <span aria-hidden="true">·</span>
-            <span>
-              Fullscreen exits: {data.integritySummary.fullscreenExitCount}
-            </span>
+      {/* 4. Integrity Indicators & Chronological Activity Timeline (Strictly Separate) */}
+      <section className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-brand-pale pb-3">
+          <div>
+            <h2 className="text-base font-semibold text-brand-slate">
+              Integrity Indicators &amp; Activity Timeline
+            </h2>
+            <p className="text-xs text-brand-muted mt-0.5">
+              Observable browser events recorded separately from the
+              candidate&apos;s competency score.
+            </p>
+          </div>
+          <div className="text-xs font-semibold text-brand-slate font-mono tabular-nums">
+            Recorded events: {data.integritySummary.totalEvents}
           </div>
         </div>
 
         <IntegrityDisclaimer />
 
-        {data.integrityEvents.length === 0 ? (
-          <p className="text-sm text-brand-eucalyptus">
-            No paste, tab-switch, or fullscreen-exit indicators were recorded
-            during this session.
-          </p>
-        ) : (
-          <div className="divide-y divide-brand-pale text-xs">
-            {data.integrityEvents.map((ev) => (
-              <div
-                key={ev.id}
-                className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
-              >
-                <div className="text-brand-ink">
-                  <span className="font-medium">
-                    {EVENT_LABELS[ev.eventType] || ev.eventType}
-                  </span>
-                  {ev.details && (
-                    <span className="text-brand-muted"> — {ev.details}</span>
-                  )}
-                </div>
-                <span className="font-mono tabular-nums text-brand-muted shrink-0">
-                  {new Date(ev.occurredAt).toLocaleTimeString()}
-                </span>
+        {/* Neutral Event Counts */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-brand-pale border-t border-b border-brand-pale py-3">
+          {[
+            { label: "Copy Events", value: data.integritySummary.copyCount },
+            { label: "Paste Events", value: data.integritySummary.pasteCount },
+            {
+              label: "Tab Switches",
+              value: data.integritySummary.tabHiddenCount,
+            },
+            {
+              label: "Focus Loss",
+              value: data.integritySummary.windowBlurCount,
+            },
+            {
+              label: "Fullscreen Exits",
+              value: data.integritySummary.fullscreenExitCount,
+            },
+          ].map((stat, idx) => (
+            <div
+              key={stat.label}
+              className={`py-2 sm:py-0 ${
+                idx === 0 ? "sm:pr-4" : idx === 4 ? "sm:pl-4" : "sm:px-4"
+              }`}
+            >
+              <div className="text-xs text-brand-muted">{stat.label}</div>
+              <div className="text-xl font-semibold text-brand-slate font-mono tabular-nums mt-0.5">
+                {stat.value}
               </div>
-            ))}
-          </div>
-        )}
-      </div>
+            </div>
+          ))}
+        </div>
 
-      {/* Recruiter Review & Decision */}
+        {/* Neutral Observable Summary */}
+        <div className="space-y-1.5">
+          <div className="text-xs font-semibold text-brand-slate">
+            Observable Event Summary
+          </div>
+          <ul className="text-xs text-brand-ink space-y-1 list-disc list-inside">
+            {data.integritySummary.neutralSummary.map((note, idx) => (
+              <li key={idx}>{note}</li>
+            ))}
+          </ul>
+        </div>
+
+        {/* Chronological Activity Timeline */}
+        <div className="pt-2 border-t border-brand-pale">
+          <h3 className="text-xs font-semibold text-brand-slate mb-2">
+            Chronological Session Timeline
+          </h3>
+          {data.integrityEvents.length === 0 ? (
+            <p className="text-sm text-brand-eucalyptus">
+              No session events have been recorded yet.
+            </p>
+          ) : (
+            <div className="divide-y divide-brand-pale text-xs">
+              {data.integrityEvents.map((ev) => (
+                <div
+                  key={ev.id}
+                  className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                >
+                  <div className="text-brand-ink">
+                    <span className="font-medium">
+                      {EVENT_LABELS[ev.eventType] || ev.eventType}
+                    </span>
+                    {ev.details && (
+                      <span className="text-brand-muted"> — {ev.details}</span>
+                    )}
+                  </div>
+                  <span className="font-mono tabular-nums text-brand-muted shrink-0">
+                    {new Date(ev.occurredAt).toLocaleString()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 5. Recruiter Review & Decision */}
       <form
         onSubmit={saveReview}
         className="bg-white border border-brand-sage/60 rounded-xl p-6 space-y-4 no-print"
@@ -580,7 +649,7 @@ export function ReportDetailPage() {
                 key={opt.value}
                 type="button"
                 onClick={() => setDecisionStatus(opt.value)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors ${
+                className={`px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
                   decisionStatus === opt.value
                     ? "bg-brand-slate text-white border-brand-slate"
                     : "bg-white text-brand-slate border-brand-sage hover:bg-brand-pale/40"
@@ -605,8 +674,8 @@ export function ReportDetailPage() {
           />
         </div>
 
-        <div className="flex items-center justify-between">
-          <span className="text-xs text-brand-muted">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <span className="text-xs text-brand-muted tabular-nums">
             {data.review.updatedAt
               ? `Last updated ${new Date(data.review.updatedAt).toLocaleString()}`
               : "Not yet reviewed"}
@@ -614,7 +683,7 @@ export function ReportDetailPage() {
           <button
             type="submit"
             disabled={savingReview}
-            className="px-4 py-2.5 rounded-lg bg-brand-eucalyptus text-white text-sm font-medium hover:bg-brand-eucalyptus/90 transition-colors disabled:opacity-50"
+            className="w-full sm:w-auto px-4 py-2.5 rounded-lg bg-brand-eucalyptus text-white text-sm font-medium hover:bg-brand-eucalyptus/90 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             {savingReview ? "Saving..." : "Save Decision & Notes"}
           </button>

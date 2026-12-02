@@ -10,14 +10,61 @@ import {
 import {
   createRecruiterSession,
   hashPassword,
+  parseCookies,
   requireRecruiter,
   revokeRecruiterSession,
+  shouldAssignAdminRole,
   verifyPassword,
   type AuthRequest,
 } from "../auth.ts";
 import { getAiStatus } from "../ai.ts";
 
 const router = Router();
+
+function isHttpsRequest(req: {
+  secure?: boolean;
+  headers: Record<string, string | string[] | undefined>;
+}): boolean {
+  const proto = req.headers["x-forwarded-proto"];
+  return Boolean(
+    req.secure ||
+      (typeof proto === "string" && proto.split(",")[0]?.trim() === "https")
+  );
+}
+
+function setSessionCookie(
+  req: {
+    secure?: boolean;
+    headers: Record<string, string | string[] | undefined>;
+  },
+  res: { cookie: (name: string, val: string, opts: Record<string, unknown>) => void },
+  token: string
+) {
+  const https = isHttpsRequest(req);
+  res.cookie("sv_session", token, {
+    httpOnly: true,
+    path: "/",
+    maxAge: 1000 * 60 * 60 * 24 * 7,
+    sameSite: https ? "none" : "lax",
+    secure: https,
+  });
+}
+
+function clearSessionCookie(
+  req: {
+    secure?: boolean;
+    headers: Record<string, string | string[] | undefined>;
+  },
+  res: { clearCookie: (name: string, opts: Record<string, unknown>) => void }
+) {
+  const https = isHttpsRequest(req);
+  res.clearCookie("sv_session", {
+    httpOnly: true,
+    path: "/",
+    sameSite: https ? "none" : "lax",
+    secure: https,
+  });
+}
 
 const registerSchema = z.object({
   fullName: z.string().trim().min(2, "Full name is required"),
@@ -43,6 +90,7 @@ function sanitizeRecruiter(r: {
   fullName: string;
   email: string;
   organization: string;
+  role: string;
   defaultRubricWeights: typeof DEFAULT_RUBRIC_WEIGHTS;
   createdAt: Date;
 }) {
@@ -52,6 +100,7 @@ function sanitizeRecruiter(r: {
     fullName: r.fullName,
     email: r.email,
     organization: r.organization,
+    role: r.role || "recruiter",
     defaultRubricWeights: r.defaultRubricWeights,
     createdAt: r.createdAt,
   };
@@ -80,6 +129,7 @@ router.post("/register", async (req, res) => {
     }
 
     const passwordHash = await hashPassword(parsed.data.password);
+    const assignAdmin = await shouldAssignAdminRole(normalizedEmail);
     const [created] = await db
       .insert(recruiters)
       .values({
@@ -87,11 +137,13 @@ router.post("/register", async (req, res) => {
         email: normalizedEmail,
         passwordHash,
         organization: parsed.data.organization,
+        role: assignAdmin ? "admin" : "recruiter",
         defaultRubricWeights: DEFAULT_RUBRIC_WEIGHTS,
       })
       .returning();
 
     const token = await createRecruiterSession(created.id);
+    setSessionCookie(req, res, token);
     return res.status(201).json({
       token,
       recruiter: sanitizeRecruiter(created),
@@ -135,6 +187,7 @@ router.post("/login", async (req, res) => {
     }
 
     const token = await createRecruiterSession(recruiter.id);
+    setSessionCookie(req, res, token);
     return res.json({
       token,
       recruiter: sanitizeRecruiter(recruiter),
@@ -151,7 +204,13 @@ router.post("/logout", async (req, res) => {
   if (authHeader?.startsWith("Bearer svs_")) {
     const rawToken = authHeader.slice("Bearer ".length).trim();
     await revokeRecruiterSession(rawToken).catch(() => {});
+  } else {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies.sv_session?.startsWith("svs_")) {
+      await revokeRecruiterSession(cookies.sv_session).catch(() => {});
+    }
   }
+  clearSessionCookie(req, res);
   return res.json({ ok: true });
 });
 
@@ -171,13 +230,15 @@ router.patch("/settings", requireRecruiter, async (req: AuthRequest, res) => {
         .json({ error: parsed.error.issues[0]?.message || "Invalid settings" });
     }
 
+    const updateFields = {
+      fullName: parsed.data.fullName,
+      organization: parsed.data.organization,
+      defaultRubricWeights: parsed.data.defaultRubricWeights,
+    };
+
     const [updated] = await db
       .update(recruiters)
-      .set({
-        fullName: parsed.data.fullName,
-        organization: parsed.data.organization,
-        defaultRubricWeights: parsed.data.defaultRubricWeights,
-      })
+      .set(updateFields)
       .where(eq(recruiters.id, req.recruiter!.id))
       .returning();
 

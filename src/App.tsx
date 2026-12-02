@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
 import {
   BrowserRouter,
+  Link,
   Navigate,
   Route,
   Routes,
+  useLocation,
 } from "react-router-dom";
 import { onAuthStateChanged } from "firebase/auth";
-import { apiRequest, getInMemoryAuthToken, setAuthToken } from "./lib/api.ts";
+import { apiRequest, setAuthToken } from "./lib/api.ts";
 import { auth } from "./lib/firebase.ts";
 import type { AiStatus, Recruiter } from "./lib/types.ts";
+import { BrandLogo } from "./components/BrandLogo.tsx";
 import { RecruiterLayout } from "./components/RecruiterLayout.tsx";
 import { AuthPage } from "./pages/AuthPage.tsx";
 import { DashboardPage } from "./pages/DashboardPage.tsx";
@@ -21,6 +24,56 @@ import { SettingsPage } from "./pages/SettingsPage.tsx";
 import { CandidateAccessPage } from "./pages/CandidateAccessPage.tsx";
 import { CandidateInterviewPage } from "./pages/CandidateInterviewPage.tsx";
 
+function RequireAuth({
+  recruiter,
+  checkingAuth,
+  children,
+}: {
+  recruiter: Recruiter | null;
+  checkingAuth: boolean;
+  children: React.ReactNode;
+}) {
+  const location = useLocation();
+  if (checkingAuth) {
+    return (
+      <div className="min-h-screen bg-brand-ivory flex items-center justify-center p-6 text-sm text-brand-muted">
+        Loading SkillVal workspace...
+      </div>
+    );
+  }
+  if (!recruiter) {
+    const from = `${location.pathname}${location.search}`;
+    return <Navigate to="/auth" state={{ from }} replace />;
+  }
+  return <>{children}</>;
+}
+
+function NotFoundPage({ hasRecruiter }: { hasRecruiter: boolean }) {
+  return (
+    <div className="min-h-screen bg-brand-ivory flex items-center justify-center p-6">
+      <div className="max-w-md w-full bg-white border border-brand-sage/60 rounded-xl p-8 text-center space-y-4">
+        <div className="flex justify-center">
+          <BrandLogo />
+        </div>
+        <h1 className="text-xl font-semibold text-brand-slate">
+          Page Not Found
+        </h1>
+        <p className="text-sm text-brand-muted leading-relaxed">
+          The page you requested does not exist or the link may have changed.
+        </p>
+        <div className="pt-2 flex flex-wrap justify-center gap-3">
+          <Link
+            to={hasRecruiter ? "/dashboard" : "/auth"}
+            className="inline-flex items-center justify-center px-4 py-2.5 rounded-lg bg-brand-slate text-white text-sm font-medium hover:bg-brand-slate/90 transition-colors"
+          >
+            {hasRecruiter ? "Return to Dashboard" : "Go to Sign In"}
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [recruiter, setRecruiter] = useState<Recruiter | null>(null);
   const [aiStatus, setAiStatus] = useState<AiStatus>({
@@ -31,8 +84,8 @@ export default function App() {
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        try {
+      try {
+        if (user) {
           const idToken = await user.getIdToken();
           const res = await apiRequest<{
             recruiter: Recruiter;
@@ -42,26 +95,19 @@ export default function App() {
           });
           setRecruiter(res.recruiter);
           setAiStatus(res.aiStatus);
-        } catch {
-          setRecruiter(null);
-        } finally {
-          setCheckingAuth(false);
-        }
-      } else if (getInMemoryAuthToken()) {
-        try {
+        } else {
+          // Restore cookie-backed or in-memory recruiter session across browser refreshes
           const res = await apiRequest<{
             recruiter: Recruiter;
             aiStatus: AiStatus;
           }>("/api/auth/me");
           setRecruiter(res.recruiter);
           setAiStatus(res.aiStatus);
-        } catch {
-          setAuthToken(null);
-          setRecruiter(null);
-        } finally {
-          setCheckingAuth(false);
         }
-      } else {
+      } catch {
+        setAuthToken(null);
+        setRecruiter(null);
+      } finally {
         setCheckingAuth(false);
       }
     });
@@ -69,26 +115,23 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  if (checkingAuth) {
-    return (
-      <div className="min-h-screen bg-brand-ivory flex items-center justify-center text-sm text-brand-muted">
-        Initializing SkillVal workspace...
-      </div>
-    );
-  }
-
   return (
     <BrowserRouter>
       <Routes>
-        {/* Public Candidate Flows */}
+        {/* Public Candidate Flows (render immediately without waiting for recruiter auth) */}
         <Route path="/i/:code" element={<CandidateAccessPage />} />
+        <Route path="/i" element={<Navigate to="/auth" replace />} />
         <Route path="/session/:token" element={<CandidateInterviewPage />} />
 
         {/* Recruiter Auth */}
         <Route
           path="/auth"
           element={
-            recruiter ? (
+            checkingAuth ? (
+              <div className="min-h-screen bg-brand-ivory flex items-center justify-center p-6 text-sm text-brand-muted">
+                Loading SkillVal workspace...
+              </div>
+            ) : recruiter ? (
               <Navigate to="/dashboard" replace />
             ) : (
               <AuthPage
@@ -105,14 +148,12 @@ export default function App() {
         <Route
           path="/"
           element={
-            recruiter ? (
+            <RequireAuth recruiter={recruiter} checkingAuth={checkingAuth}>
               <RecruiterLayout
-                recruiter={recruiter}
+                recruiter={recruiter!}
                 onLogout={() => setRecruiter(null)}
               />
-            ) : (
-              <Navigate to="/auth" replace />
-            )
+            </RequireAuth>
           }
         >
           <Route index element={<Navigate to="/dashboard" replace />} />
@@ -141,7 +182,10 @@ export default function App() {
           />
         </Route>
 
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        <Route
+          path="*"
+          element={<NotFoundPage hasRecruiter={Boolean(recruiter)} />}
+        />
       </Routes>
     </BrowserRouter>
   );

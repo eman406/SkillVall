@@ -60,6 +60,7 @@ export const recruiters = pgTable("recruiters", {
   email: text("email").notNull().unique(),
   passwordHash: text("password_hash"),
   organization: text("organization").notNull().default("SkillVal Workspace"),
+  role: text("role").notNull().default("recruiter"),
   defaultRubricWeights: jsonb("default_rubric_weights")
     .$type<RubricWeights>()
     .notNull()
@@ -82,11 +83,19 @@ export const interviews = pgTable("interviews", {
   recruiterId: integer("recruiter_id")
     .notNull()
     .references(() => recruiters.id, { onDelete: "cascade" }),
+  interviewMode: text("interview_mode").notNull().default("written"),
   title: text("title").notNull(),
   jobDescription: text("job_description").notNull(),
+  interviewRequirements: text("interview_requirements").notNull().default(""),
   requiredSkills: jsonb("required_skills").$type<string[]>().notNull(),
   experienceLevel: text("experience_level").notNull(),
+  questionDifficulty: text("question_difficulty").notNull().default("standard"),
+  scenarioPreference: text("scenario_preference")
+    .notNull()
+    .default("scenario_focused"),
+  randomizeQuestions: boolean("randomize_questions").notNull().default(false),
   questionCount: integer("question_count").notNull().default(5),
+  hasTimeLimit: boolean("has_time_limit").notNull().default(true),
   durationMinutes: integer("duration_minutes").notNull().default(30),
   deadline: timestamp("deadline"),
   status: text("status").notNull().default("draft"),
@@ -154,6 +163,7 @@ export const candidateSessions = pgTable(
     startedAt: timestamp("started_at"),
     submittedAt: timestamp("submitted_at"),
     currentQuestionIndex: integer("current_question_index").notNull().default(0),
+    questionOrderIds: jsonb("question_order_ids").$type<number[]>(),
     evaluationError: text("evaluation_error"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },

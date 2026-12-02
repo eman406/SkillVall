@@ -3,6 +3,7 @@
   "appId": "1:57506633612:web:40e59ad79d581fa232a8a9",
   "apiKey": "AIzaSyANNKvhljmi2pHgLqtBCk6W1lpBkfrcLZM",
   "authDomain": "charged-gist-rk4jk.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-skillvalskillbey-576b9395-90f5-4cd1-8dc3-139cb2e2bc61",
   "storageBucket": "charged-gist-rk4jk.firebasestorage.app",
   "messagingSenderId": "57506633612",
   "measurementId": "",

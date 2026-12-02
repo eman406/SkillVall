@@ -6,12 +6,17 @@ import { apiRequest } from "../lib/api.ts";
 
 interface PublicInterview {
   id: number;
+  interviewMode?: "written" | "voice" | "video";
   title: string;
   jobDescription: string;
+  interviewRequirements?: string;
   requiredSkills: string[];
   experienceLevel: string;
+  questionDifficulty?: string;
+  randomizeQuestions?: boolean;
   questionCount: number;
   actualQuestionCount: number;
+  hasTimeLimit?: boolean;
   durationMinutes: number;
   deadline: string | null;
   status: "draft" | "published" | "completed";
@@ -151,7 +156,9 @@ export function CandidateAccessPage() {
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-brand-slate" />
-                {interview.durationMinutes} minutes
+                {interview.hasTimeLimit === false
+                  ? "Untimed"
+                  : `${interview.durationMinutes} minutes`}
               </span>
               <span aria-hidden="true">·</span>
               <span className="capitalize">
@@ -175,6 +182,16 @@ export function CandidateAccessPage() {
             <p className="text-sm text-brand-ink leading-relaxed whitespace-pre-line">
               {interview.jobDescription}
             </p>
+            {interview.interviewRequirements && (
+              <div className="pt-1">
+                <h3 className="text-xs font-semibold text-brand-slate mb-1">
+                  Assessment Focus &amp; Requirements
+                </h3>
+                <p className="text-sm text-brand-ink leading-relaxed whitespace-pre-line">
+                  {interview.interviewRequirements}
+                </p>
+              </div>
+            )}
             <p className="text-xs text-brand-eucalyptus">
               Focus areas: {interview.requiredSkills.join(" · ")}
             </p>
@@ -197,15 +214,16 @@ export function CandidateAccessPage() {
             </div>
             <p className="text-xs text-brand-ink leading-relaxed">
               During the active written interview session, SkillVal records
-              only session-relevant browser indicators: paste events inside
-              answer fields, browser tab visibility changes, and{" "}
+              only session-scoped browser indicators: copy and paste actions,
+              browser tab visibility changes, window focus loss, session start
+              and submission timestamps
               {interview.requireFullscreen
-                ? "fullscreen entry/exit transitions."
-                : "session timestamps."}{" "}
+                ? ", and fullscreen entry/exit transitions."
+                : "."}{" "}
               SkillVal never accesses unrelated browser tabs, passwords, local
               files, camera, microphone, or external applications. Recorded
-              indicators are provided strictly as context for human recruiter
-              review.
+              indicators are provided strictly as neutral context for human
+              recruiter review.
             </p>
           </div>
         </div>
@@ -330,8 +348,8 @@ export function CandidateAccessPage() {
               />
               <span>
                 I understand and acknowledge that this written interview records
-                session-scoped integrity indicators (paste actions in answer
-                fields, tab visibility changes
+                session-scoped integrity indicators (copy and paste actions,
+                tab visibility changes, window focus loss, session timestamps
                 {interview.requireFullscreen
                   ? ", and fullscreen exit/entry events"
                   : ""}

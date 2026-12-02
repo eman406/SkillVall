@@ -39,6 +39,7 @@ export async function apiRequest<T>(
   }
 
   const res = await fetch(url, {
+    credentials: "same-origin",
     ...options,
     headers,
   });

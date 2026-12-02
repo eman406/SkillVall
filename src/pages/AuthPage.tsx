@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { signInWithPopup } from "firebase/auth";
 import { ShieldCheck, FileText, BarChart3, ArrowRight } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo.tsx";
@@ -21,6 +21,9 @@ export function AuthPage({ onAuthSuccess }: Props) {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
+  const redirectTo =
+    (location.state as { from?: string } | null)?.from || "/dashboard";
 
   async function handleGoogleSignIn() {
     setError("");
@@ -36,7 +39,7 @@ export function AuthPage({ onAuthSuccess }: Props) {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       onAuthSuccess(data.recruiter, data.aiStatus);
-      navigate("/dashboard");
+      navigate(redirectTo, { replace: true });
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Google sign-in failed."
@@ -71,7 +74,7 @@ export function AuthPage({ onAuthSuccess }: Props) {
       );
       setAuthToken(data.token);
       onAuthSuccess(data.recruiter, data.aiStatus);
-      navigate("/dashboard");
+      navigate(redirectTo, { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed");
     } finally {
@@ -143,8 +146,8 @@ export function AuthPage({ onAuthSuccess }: Props) {
       </div>
 
       {/* Right Auth & Candidate Access Panel */}
-      <div className="lg:w-1/2 flex flex-col items-center justify-center p-6 sm:p-12 gap-6">
-        <div className="w-full max-w-md bg-white border border-brand-sage/60 rounded-xl p-8">
+      <div className="lg:w-1/2 flex flex-col items-center justify-center p-4 sm:p-8 lg:p-12 gap-6">
+        <div className="w-full max-w-md bg-white border border-brand-sage/60 rounded-xl p-6 sm:p-8">
           <div className="mb-6">
             <h2 className="text-xl font-semibold text-brand-slate">
               {mode === "login"
@@ -292,17 +295,20 @@ export function AuthPage({ onAuthSuccess }: Props) {
           <p className="text-xs font-semibold text-brand-slate mb-2">
             Are you a candidate with an interview code?
           </p>
-          <form onSubmit={handleOpenCandidateLink} className="flex gap-2">
+          <form
+            onSubmit={handleOpenCandidateLink}
+            className="flex flex-col sm:flex-row gap-2"
+          >
             <input
               type="text"
               value={candidateCode}
               onChange={(e) => setCandidateCode(e.target.value)}
               placeholder="Enter code (e.g., sv-a1b2c3d4e5)"
-              className="flex-1 px-3 py-2 rounded-lg bg-white border border-brand-sage text-sm text-brand-ink focus:outline-none focus:ring-2 focus:ring-brand-eucalyptus/40"
+              className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-white border border-brand-sage text-sm text-brand-ink focus:outline-none focus:ring-2 focus:ring-brand-eucalyptus/40"
             />
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-brand-eucalyptus text-white text-sm font-medium hover:bg-brand-eucalyptus/90 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-brand-eucalyptus text-white text-sm font-medium hover:bg-brand-eucalyptus/90 transition-colors whitespace-nowrap shrink-0"
             >
               Open <ArrowRight className="w-4 h-4" />
             </button>

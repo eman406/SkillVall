@@ -16,6 +16,7 @@ export interface Recruiter {
   fullName: string;
   email: string;
   organization: string;
+  role: string;
   defaultRubricWeights: RubricWeights;
   createdAt: string;
 }
@@ -23,11 +24,17 @@ export interface Recruiter {
 export interface Interview {
   id: number;
   recruiterId: number;
+  interviewMode: "written" | "voice" | "video";
   title: string;
   jobDescription: string;
+  interviewRequirements: string;
   requiredSkills: string[];
   experienceLevel: "junior" | "mid" | "senior" | "lead";
+  questionDifficulty: "foundational" | "standard" | "challenging";
+  scenarioPreference: "scenario_focused" | "balanced";
+  randomizeQuestions: boolean;
   questionCount: number;
+  hasTimeLimit: boolean;
   durationMinutes: number;
   deadline: string | null;
   status: "draft" | "published" | "completed";

@@ -1,7 +1,7 @@
 import type { Request, Response, NextFunction } from "express";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { db } from "../db/index.ts";
 import {
   recruiters,
@@ -10,12 +10,15 @@ import {
 } from "../db/schema.ts";
 import { adminAuth } from "./firebase-admin.ts";
 
+const OWNER_ADMIN_EMAIL = "e.zaheer406@gmail.com";
+
 export interface AuthenticatedRecruiter {
   id: number;
   uid: string | null;
   fullName: string;
   email: string;
   organization: string;
+  role: string;
   defaultRubricWeights: typeof DEFAULT_RUBRIC_WEIGHTS;
   createdAt: Date;
 }
@@ -39,6 +42,51 @@ export async function verifyPassword(
 
 export function hashToken(rawToken: string): string {
   return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+
+function toAuthenticatedRecruiter(r: {
+  id: number;
+  uid: string | null;
+  fullName: string;
+  email: string;
+  organization: string;
+  role: string;
+  defaultRubricWeights: typeof DEFAULT_RUBRIC_WEIGHTS;
+  createdAt: Date;
+}): AuthenticatedRecruiter {
+  return {
+    id: r.id,
+    uid: r.uid,
+    fullName: r.fullName,
+    email: r.email,
+    organization: r.organization,
+    role: r.role || "recruiter",
+    defaultRubricWeights: r.defaultRubricWeights,
+    createdAt: r.createdAt,
+  };
+}
+
+export async function shouldAssignAdminRole(email: string): Promise<boolean> {
+  if (email.toLowerCase() === OWNER_ADMIN_EMAIL) return true;
+  const [adminRow] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(recruiters)
+    .where(eq(recruiters.role, "admin"));
+  return (adminRow?.count ?? 0) === 0;
+}
+
+async function ensureOwnerAdminRole<T extends { id: number; email: string; role: string }>(
+  row: T
+): Promise<T> {
+  if (row.role !== "admin" && row.email.toLowerCase() === OWNER_ADMIN_EMAIL) {
+    const [updated] = await db
+      .update(recruiters)
+      .set({ role: "admin" })
+      .where(eq(recruiters.id, row.id))
+      .returning();
+    return (updated as unknown as T) || { ...row, role: "admin" };
+  }
+  return row;
 }
 
 export async function createRecruiterSession(
@@ -80,15 +128,8 @@ export async function upsertFirebaseRecruiter(params: {
     .limit(1);
 
   if (existingByUid) {
-    return {
-      id: existingByUid.id,
-      uid: existingByUid.uid,
-      fullName: existingByUid.fullName,
-      email: existingByUid.email,
-      organization: existingByUid.organization,
-      defaultRubricWeights: existingByUid.defaultRubricWeights,
-      createdAt: existingByUid.createdAt,
-    };
+    const ensured = await ensureOwnerAdminRole(existingByUid);
+    return toAuthenticatedRecruiter(ensured);
   }
 
   const [existingByEmail] = await db
@@ -98,23 +139,22 @@ export async function upsertFirebaseRecruiter(params: {
     .limit(1);
 
   if (existingByEmail) {
+    const assignAdmin =
+      existingByEmail.role === "admin" ||
+      normalizedEmail === OWNER_ADMIN_EMAIL;
     const [updated] = await db
       .update(recruiters)
-      .set({ uid: params.uid })
+      .set({
+        uid: params.uid,
+        role: assignAdmin ? "admin" : existingByEmail.role,
+      })
       .where(eq(recruiters.id, existingByEmail.id))
       .returning();
 
-    return {
-      id: updated.id,
-      uid: updated.uid,
-      fullName: updated.fullName,
-      email: updated.email,
-      organization: updated.organization,
-      defaultRubricWeights: updated.defaultRubricWeights,
-      createdAt: updated.createdAt,
-    };
+    return toAuthenticatedRecruiter(updated);
   }
 
+  const assignAdmin = await shouldAssignAdminRole(normalizedEmail);
   const [created] = await db
     .insert(recruiters)
     .values({
@@ -122,6 +162,7 @@ export async function upsertFirebaseRecruiter(params: {
       fullName: displayName,
       email: normalizedEmail,
       organization: "SkillVal Workspace",
+      role: assignAdmin ? "admin" : "recruiter",
       defaultRubricWeights: DEFAULT_RUBRIC_WEIGHTS,
     })
     .onConflictDoUpdate({
@@ -130,15 +171,26 @@ export async function upsertFirebaseRecruiter(params: {
     })
     .returning();
 
-  return {
-    id: created.id,
-    uid: created.uid,
-    fullName: created.fullName,
-    email: created.email,
-    organization: created.organization,
-    defaultRubricWeights: created.defaultRubricWeights,
-    createdAt: created.createdAt,
-  };
+  return toAuthenticatedRecruiter(created);
+}
+
+export function parseCookies(cookieHeader?: string): Record<string, string> {
+  if (!cookieHeader) return {};
+  const result: Record<string, string> = {};
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
 }
 
 export async function requireRecruiter(
@@ -147,15 +199,20 @@ export async function requireRecruiter(
   next: NextFunction
 ) {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  let token = "";
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    token = authHeader.slice("Bearer ".length).trim();
+  } else {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies.sv_session) {
+      token = cookies.sv_session.trim();
+    }
+  }
+
+  if (!token) {
     return res
       .status(401)
       .json({ error: "Authentication required. Please sign in." });
-  }
-
-  const token = authHeader.slice("Bearer ".length).trim();
-  if (!token) {
-    return res.status(401).json({ error: "Authentication token missing." });
   }
 
   try {
@@ -188,15 +245,9 @@ export async function requireRecruiter(
         return res.status(401).json({ error: "Recruiter account not found." });
       }
 
-      req.recruiter = {
-        id: recruiter.id,
-        uid: recruiter.uid,
-        fullName: recruiter.fullName,
-        email: recruiter.email,
-        organization: recruiter.organization,
-        defaultRubricWeights: recruiter.defaultRubricWeights,
-        createdAt: recruiter.createdAt,
-      };
+      const ensured = await ensureOwnerAdminRole(recruiter);
+
+      req.recruiter = toAuthenticatedRecruiter(ensured);
       req.authKind = "session";
       req.sessionTokenHash = tokenHash;
       return next();

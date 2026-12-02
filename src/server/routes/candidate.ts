@@ -21,17 +21,31 @@ function countWords(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
+function shuffleIds(ids: number[]): number[] {
+  const arr = [...ids];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 router.get("/interview/:code", async (req, res) => {
   try {
     const code = req.params.code.trim();
     const [row] = await db
       .select({
         id: interviews.id,
+        interviewMode: interviews.interviewMode,
         title: interviews.title,
         jobDescription: interviews.jobDescription,
+        interviewRequirements: interviews.interviewRequirements,
         requiredSkills: interviews.requiredSkills,
         experienceLevel: interviews.experienceLevel,
+        questionDifficulty: interviews.questionDifficulty,
+        randomizeQuestions: interviews.randomizeQuestions,
         questionCount: interviews.questionCount,
+        hasTimeLimit: interviews.hasTimeLimit,
         durationMinutes: interviews.durationMinutes,
         deadline: interviews.deadline,
         status: interviews.status,
@@ -200,9 +214,14 @@ router.get("/session/:token", async (req, res) => {
     const [interview] = await db
       .select({
         id: interviews.id,
+        interviewMode: interviews.interviewMode,
         title: interviews.title,
+        interviewRequirements: interviews.interviewRequirements,
         requiredSkills: interviews.requiredSkills,
         experienceLevel: interviews.experienceLevel,
+        questionDifficulty: interviews.questionDifficulty,
+        randomizeQuestions: interviews.randomizeQuestions,
+        hasTimeLimit: interviews.hasTimeLimit,
         durationMinutes: interviews.durationMinutes,
         requireFullscreen: interviews.requireFullscreen,
         allowFollowUps: interviews.allowFollowUps,
@@ -224,7 +243,7 @@ router.get("/session/:token", async (req, res) => {
       .where(eq(candidates.id, sessionRow.candidateId))
       .limit(1);
 
-    const questions =
+    const rawQuestions =
       sessionRow.status === "registered"
         ? []
         : await db
@@ -238,6 +257,25 @@ router.get("/session/:token", async (req, res) => {
             .from(interviewQuestions)
             .where(eq(interviewQuestions.interviewId, sessionRow.interviewId))
             .orderBy(asc(interviewQuestions.orderIndex));
+
+    let questions = rawQuestions;
+    if (
+      rawQuestions.length > 0 &&
+      Array.isArray(sessionRow.questionOrderIds) &&
+      sessionRow.questionOrderIds.length > 0
+    ) {
+      const byId = new Map(rawQuestions.map((q) => [q.id, q]));
+      const ordered = sessionRow.questionOrderIds
+        .map((qId) => byId.get(qId))
+        .filter((q): q is (typeof rawQuestions)[number] => Boolean(q));
+      const seen = new Set(ordered.map((q) => q.id));
+      for (const q of rawQuestions) {
+        if (!seen.has(q.id)) {
+          ordered.push(q);
+        }
+      }
+      questions = ordered;
+    }
 
     const existingAnswers =
       sessionRow.status === "registered"
@@ -298,13 +336,44 @@ router.post("/session/:token/start", async (req, res) => {
     }
 
     if (sessionRow.status === "registered") {
+      const [interview] = await db
+        .select()
+        .from(interviews)
+        .where(eq(interviews.id, sessionRow.interviewId))
+        .limit(1);
+
+      const qRows = await db
+        .select({ id: interviewQuestions.id })
+        .from(interviewQuestions)
+        .where(eq(interviewQuestions.interviewId, sessionRow.interviewId))
+        .orderBy(asc(interviewQuestions.orderIndex));
+
+      const baseIds = qRows.map((q) => q.id);
+      const questionOrderIds = interview?.randomizeQuestions
+        ? shuffleIds(baseIds)
+        : baseIds;
+
+      const startedAt = new Date();
       await db
         .update(candidateSessions)
         .set({
           status: "in_progress",
-          startedAt: new Date(),
+          startedAt,
+          questionOrderIds,
         })
         .where(eq(candidateSessions.id, sessionRow.id));
+
+      await db.insert(integrityEvents).values({
+        sessionId: sessionRow.id,
+        candidateId: sessionRow.candidateId,
+        interviewId: sessionRow.interviewId,
+        questionId: null,
+        eventType: "session_started",
+        details: interview?.randomizeQuestions
+          ? "Written interview session started with randomized question order"
+          : "Written interview session started",
+        occurredAt: startedAt,
+      });
     }
 
     return res.json({ ok: true });
@@ -498,7 +567,11 @@ router.post("/session/:token/follow-up", async (req, res) => {
       candidateResponse: parsed.data.responseText,
     });
 
-    if (!decision.shouldAskFollowUp || !decision.followUpQuestion) {
+    if (
+      !decision.shouldAskFollowUp ||
+      !decision.followUpQuestion ||
+      decision.mode !== "live_ai"
+    ) {
       return res.json({ followUpCreated: false });
     }
 
@@ -540,9 +613,11 @@ router.post("/session/:token/integrity", async (req, res) => {
     const token = req.params.token;
     const schema = z.object({
       eventType: z.enum([
+        "copy",
         "paste",
         "tab_hidden",
         "tab_visible",
+        "window_blur",
         "fullscreen_enter",
         "fullscreen_exit",
       ]),
@@ -649,6 +724,16 @@ router.post("/session/:token/submit", async (req, res) => {
       .set({ status: "submitted", submittedAt: now })
       .where(eq(candidateSessions.id, sessionRow.id));
 
+    await db.insert(integrityEvents).values({
+      sessionId: sessionRow.id,
+      candidateId: sessionRow.candidateId,
+      interviewId: sessionRow.interviewId,
+      questionId: null,
+      eventType: "session_submitted",
+      details: "Candidate submitted written interview responses",
+      occurredAt: now,
+    });
+
     try {
       const allAnswers = await db
         .select()
@@ -661,6 +746,7 @@ router.post("/session/:token/submit", async (req, res) => {
       const evalResult = await evaluateCandidateSession({
         jobTitle: interview.title,
         experienceLevel: interview.experienceLevel,
+        interviewRequirements: interview.interviewRequirements,
         requiredSkills: interview.requiredSkills,
         rubricWeights: interview.rubricWeights,
         answers: allAnswers.map((a) => {

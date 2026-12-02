@@ -8,11 +8,16 @@ import {
   interviewQuestions,
   candidateSessions,
   candidates,
+  aiEvaluations,
+  recruiterReviews,
   rubricWeightsSchema,
   DEFAULT_RUBRIC_WEIGHTS,
 } from "../../db/schema.ts";
 import { requireRecruiter, type AuthRequest } from "../auth.ts";
-import { generateInterviewQuestions } from "../ai.ts";
+import {
+  generateInterviewQuestions,
+  generateQuestionVariation,
+} from "../ai.ts";
 
 const router = Router();
 router.use(requireRecruiter);
@@ -22,16 +27,28 @@ function createUniqueCode(): string {
 }
 
 const createInterviewSchema = z.object({
+  interviewMode: z.enum(["written", "voice", "video"]).optional().default("written"),
   title: z.string().trim().min(3, "Job title must be at least 3 characters"),
   jobDescription: z
     .string()
     .trim()
     .min(20, "Job description must be at least 20 characters"),
+  interviewRequirements: z.string().trim().max(4000).optional().default(""),
   requiredSkills: z
     .array(z.string().trim().min(1))
     .min(1, "Enter at least one required skill"),
   experienceLevel: z.enum(["junior", "mid", "senior", "lead"]),
+  questionDifficulty: z
+    .enum(["foundational", "standard", "challenging"])
+    .optional()
+    .default("standard"),
+  scenarioPreference: z
+    .enum(["scenario_focused", "balanced"])
+    .optional()
+    .default("scenario_focused"),
+  randomizeQuestions: z.boolean().optional().default(false),
   questionCount: z.number().int().min(1).max(12),
+  hasTimeLimit: z.boolean().optional().default(true),
   durationMinutes: z.number().int().min(5).max(180),
   deadline: z.string().nullable().optional(),
   requireFullscreen: z.boolean().optional().default(false),
@@ -60,11 +77,15 @@ router.get("/dashboard", async (req: AuthRequest, res) => {
 
     let totalCandidates = 0;
     let submittedCandidates = 0;
+    let evaluatedCandidates = 0;
+    let averageScore: number | null = null;
+    let shortlistedOrSelected = 0;
     let recentActivity: Array<{
       id: number;
       candidateName: string;
       interviewTitle: string;
       status: string;
+      overallScore: number | null;
       timestamp: Date;
     }> = [];
 
@@ -77,6 +98,7 @@ router.get("/dashboard", async (req: AuthRequest, res) => {
           submittedAt: candidateSessions.submittedAt,
           candidateName: candidates.fullName,
           interviewTitle: interviews.title,
+          overallScore: aiEvaluations.overallScore,
         })
         .from(candidateSessions)
         .innerJoin(candidates, eq(candidateSessions.candidateId, candidates.id))
@@ -84,9 +106,10 @@ router.get("/dashboard", async (req: AuthRequest, res) => {
           interviews,
           eq(candidateSessions.interviewId, interviews.id)
         )
+        .leftJoin(aiEvaluations, eq(aiEvaluations.sessionId, candidateSessions.id))
         .where(inArray(candidateSessions.interviewId, interviewIds))
         .orderBy(desc(candidateSessions.createdAt))
-        .limit(10);
+        .limit(8);
 
       const allSessionsCount = await db
         .select({ count: sql<number>`count(*)::int` })
@@ -103,13 +126,40 @@ router.get("/dashboard", async (req: AuthRequest, res) => {
           )
         );
 
+      const evalAgg = await db
+        .select({
+          count: sql<number>`count(${aiEvaluations.id})::int`,
+          avgScore: sql<number | null>`round(avg(${aiEvaluations.overallScore}))::int`,
+        })
+        .from(candidateSessions)
+        .innerJoin(aiEvaluations, eq(aiEvaluations.sessionId, candidateSessions.id))
+        .where(inArray(candidateSessions.interviewId, interviewIds));
+
+      const shortlistedCount = await db
+        .select({ count: sql<number>`count(${recruiterReviews.id})::int` })
+        .from(candidateSessions)
+        .innerJoin(
+          recruiterReviews,
+          eq(recruiterReviews.sessionId, candidateSessions.id)
+        )
+        .where(
+          and(
+            inArray(candidateSessions.interviewId, interviewIds),
+            inArray(recruiterReviews.decisionStatus, ["shortlisted", "selected"])
+          )
+        );
+
       totalCandidates = allSessionsCount[0]?.count ?? 0;
       submittedCandidates = submittedCount[0]?.count ?? 0;
+      evaluatedCandidates = evalAgg[0]?.count ?? 0;
+      averageScore = evalAgg[0]?.avgScore ?? null;
+      shortlistedOrSelected = shortlistedCount[0]?.count ?? 0;
       recentActivity = sessions.map((s) => ({
         id: s.id,
         candidateName: s.candidateName,
         interviewTitle: s.interviewTitle,
         status: s.status,
+        overallScore: s.overallScore ?? null,
         timestamp: s.submittedAt || s.createdAt,
       }));
     }
@@ -127,6 +177,9 @@ router.get("/dashboard", async (req: AuthRequest, res) => {
           .length,
         totalCandidates,
         submittedCandidates,
+        evaluatedCandidates,
+        averageScore,
+        shortlistedOrSelected,
       },
       recentActivity,
       recentInterviews: myInterviews.slice(0, 5),
@@ -181,6 +234,13 @@ router.post("/", async (req: AuthRequest, res) => {
     }
 
     const data = parsed.data;
+    if (data.interviewMode !== "written") {
+      return res.status(400).json({
+        error:
+          "Voice and Video interview modes are Coming Soon and cannot be created in this MVP. Please select Written Interview.",
+      });
+    }
+
     const maxFollowUps = Math.min(
       2,
       Math.max(1, Math.ceil(data.questionCount / 2))
@@ -190,11 +250,17 @@ router.post("/", async (req: AuthRequest, res) => {
       .insert(interviews)
       .values({
         recruiterId: req.recruiter!.id,
+        interviewMode: "written",
         title: data.title,
         jobDescription: data.jobDescription,
+        interviewRequirements: data.interviewRequirements,
         requiredSkills: data.requiredSkills,
         experienceLevel: data.experienceLevel,
+        questionDifficulty: data.questionDifficulty,
+        scenarioPreference: data.scenarioPreference,
+        randomizeQuestions: data.randomizeQuestions,
         questionCount: data.questionCount,
+        hasTimeLimit: data.hasTimeLimit,
         durationMinutes: data.durationMinutes,
         deadline: data.deadline ? new Date(data.deadline) : null,
         status: "draft",
@@ -247,7 +313,10 @@ router.get("/:id", async (req: AuthRequest, res) => {
       .where(eq(interviewQuestions.interviewId, id))
       .orderBy(asc(interviewQuestions.orderIndex));
 
-    return res.json({ interview, questions });
+    return res.json({
+      interview,
+      questions,
+    });
   } catch (err) {
     console.error("Get interview error:", err);
     return res.status(500).json({ error: "Failed to load interview." });
@@ -283,8 +352,19 @@ router.patch("/:id", async (req: AuthRequest, res) => {
       return res.status(404).json({ error: "Interview not found." });
     }
 
+    if (
+      parsed.data.interviewMode !== undefined &&
+      parsed.data.interviewMode !== "written"
+    ) {
+      return res.status(400).json({
+        error:
+          "Voice and Video interview modes are Coming Soon and cannot be enabled in this MVP.",
+      });
+    }
+
     const updateData: Record<string, unknown> = {
       ...parsed.data,
+      interviewMode: "written",
       updatedAt: new Date(),
     };
     if (parsed.data.deadline !== undefined) {
@@ -315,6 +395,10 @@ router.post("/:id/generate-questions", async (req: AuthRequest, res) => {
 
     const replaceExisting = req.body?.replaceExisting !== false;
     const useDemoMode = req.body?.useDemoMode === true;
+    const requestId =
+      typeof req.body?.requestId === "string" && req.body.requestId.trim()
+        ? req.body.requestId.trim()
+        : undefined;
 
     const [interview] = await db
       .select()
@@ -331,12 +415,21 @@ router.post("/:id/generate-questions", async (req: AuthRequest, res) => {
       return res.status(404).json({ error: "Interview not found." });
     }
 
+    const variationSeed =
+      typeof req.body?.variationSeed === "string"
+        ? req.body.variationSeed
+        : undefined;
+
     const generated = await generateInterviewQuestions({
       title: interview.title,
       jobDescription: interview.jobDescription,
+      interviewRequirements: interview.interviewRequirements,
       requiredSkills: interview.requiredSkills,
       experienceLevel: interview.experienceLevel,
+      questionDifficulty: interview.questionDifficulty,
+      scenarioPreference: interview.scenarioPreference,
       questionCount: interview.questionCount,
+      variationSeed,
       useDemoMode,
     });
 
@@ -538,6 +631,90 @@ router.delete("/:id/questions/:questionId", async (req: AuthRequest, res) => {
   }
 });
 
+router.post(
+  "/:id/questions/:questionId/variation",
+  async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      const questionId = Number(req.params.questionId);
+      const useDemoMode = req.body?.useDemoMode === true;
+      const requestId =
+        typeof req.body?.requestId === "string" && req.body.requestId.trim()
+          ? req.body.requestId.trim()
+          : undefined;
+
+      const [interview] = await db
+        .select()
+        .from(interviews)
+        .where(
+          and(
+            eq(interviews.id, id),
+            eq(interviews.recruiterId, req.recruiter!.id)
+          )
+        )
+        .limit(1);
+
+      if (!interview) {
+        return res.status(404).json({ error: "Interview not found." });
+      }
+
+      const [question] = await db
+        .select()
+        .from(interviewQuestions)
+        .where(
+          and(
+            eq(interviewQuestions.id, questionId),
+            eq(interviewQuestions.interviewId, id)
+          )
+        )
+        .limit(1);
+
+      if (!question) {
+        return res.status(404).json({ error: "Question not found." });
+      }
+
+      const variation = await generateQuestionVariation({
+        title: interview.title,
+        jobDescription: interview.jobDescription,
+        interviewRequirements: interview.interviewRequirements,
+        requiredSkills: interview.requiredSkills,
+        experienceLevel: interview.experienceLevel,
+        questionDifficulty: interview.questionDifficulty,
+        scenarioPreference: interview.scenarioPreference,
+        currentPrompt: question.prompt,
+        questionType:
+          question.questionType === "competency" ? "competency" : "technical",
+        skillTag: question.skillTag,
+        useDemoMode,
+      });
+
+      const [updated] = await db
+        .update(interviewQuestions)
+        .set({
+          prompt: variation.question.prompt,
+          skillTag: variation.question.skillTag || question.skillTag,
+          expectedCriteria: variation.question.expectedCriteria,
+          isAiGenerated: true,
+        })
+        .where(eq(interviewQuestions.id, question.id))
+        .returning();
+
+      return res.json({
+        question: updated,
+        aiMode: variation.mode,
+      });
+    } catch (err) {
+      console.error("Question variation error:", err);
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to generate question variation.",
+      });
+    }
+  }
+);
+
 router.post("/:id/publish", async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
@@ -554,6 +731,13 @@ router.post("/:id/publish", async (req: AuthRequest, res) => {
 
     if (!interview) {
       return res.status(404).json({ error: "Interview not found." });
+    }
+
+    if (interview.interviewMode !== "written") {
+      return res.status(400).json({
+        error:
+          "Only Written Interviews can be published in this MVP. Voice and Video modes are Coming Soon.",
+      });
     }
 
     const questions = await db

@@ -10,6 +10,7 @@ import {
   Send,
   ShieldCheck,
   MessageSquarePlus,
+  BookOpen,
 } from "lucide-react";
 import { BrandLogo } from "../components/BrandLogo.tsx";
 import { StatusBadge } from "../components/StatusBadge.tsx";
@@ -28,9 +29,14 @@ interface CandidateSessionPayload {
   };
   interview: {
     id: number;
+    interviewMode?: "written" | "voice" | "video";
     title: string;
+    interviewRequirements?: string;
     requiredSkills: string[];
     experienceLevel: string;
+    questionDifficulty?: string;
+    randomizeQuestions?: boolean;
+    hasTimeLimit?: boolean;
     durationMinutes: number;
     requireFullscreen: boolean;
     allowFollowUps: boolean;
@@ -69,8 +75,12 @@ export function CandidateInterviewPage() {
   const [lastSavedText, setLastSavedText] = useState("");
   const [checkingFollowUp, setCheckingFollowUp] = useState(false);
   const [showSubmitModal, setShowSubmitModal] = useState(false);
+  const [showInstructions, setShowInstructions] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
+  const fullscreenSupported =
+    typeof document !== "undefined" &&
+    Boolean(document.documentElement.requestFullscreen);
 
   const currentQuestionIdRef = useRef<number | null>(null);
 
@@ -106,13 +116,15 @@ export function CandidateInterviewPage() {
     currentQuestionIdRef.current = currentQuestion?.id ?? null;
   }, [currentQuestion]);
 
-  // Countdown Timer
+  // Countdown Timer (only when hasTimeLimit is enabled)
   useEffect(() => {
     if (
       !data ||
       data.session.status !== "in_progress" ||
-      !data.session.startedAt
+      !data.session.startedAt ||
+      data.interview.hasTimeLimit === false
     ) {
+      setRemainingSeconds(null);
       return;
     }
 
@@ -129,13 +141,15 @@ export function CandidateInterviewPage() {
     return () => clearInterval(timer);
   }, [data]);
 
-  // Integrity Monitoring: Tab Visibility & Fullscreen Transitions (active only during in_progress)
+  // Integrity Monitoring: Copy, Paste, Tab Visibility, Window Focus Loss & Fullscreen Transitions (active only during in_progress)
   const recordIntegrityEvent = useCallback(
     async (
       eventType:
+        | "copy"
         | "paste"
         | "tab_hidden"
         | "tab_visible"
+        | "window_blur"
         | "fullscreen_enter"
         | "fullscreen_exit",
       details?: string
@@ -164,12 +178,27 @@ export function CandidateInterviewPage() {
   useEffect(() => {
     if (!data || data.session.status !== "in_progress") return;
 
+    let blurTimer: ReturnType<typeof setTimeout> | null = null;
+
     const onVisibilityChange = () => {
       if (document.hidden) {
-        recordIntegrityEvent("tab_hidden", "Browser tab lost focus");
+        if (blurTimer) {
+          clearTimeout(blurTimer);
+          blurTimer = null;
+        }
+        recordIntegrityEvent("tab_hidden", "Browser tab lost visibility");
       } else {
         recordIntegrityEvent("tab_visible", "Returned to interview tab");
       }
+    };
+
+    const onWindowBlur = () => {
+      // Wait briefly so tab switches resolve to tab_hidden without duplicate window_blur
+      blurTimer = setTimeout(() => {
+        if (!document.hidden) {
+          recordIntegrityEvent("window_blur", "Browser window lost focus");
+        }
+      }, 250);
     };
 
     const onFullscreenChange = () => {
@@ -182,10 +211,13 @@ export function CandidateInterviewPage() {
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", onWindowBlur);
     document.addEventListener("fullscreenchange", onFullscreenChange);
 
     return () => {
+      if (blurTimer) clearTimeout(blurTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onWindowBlur);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
     };
   }, [data, recordIntegrityEvent]);
@@ -386,7 +418,9 @@ export function CandidateInterviewPage() {
             <div>
               <span className="text-xs text-brand-muted block">Duration</span>
               <span className="font-semibold text-brand-slate font-mono tabular-nums">
-                {data.interview.durationMinutes} minutes
+                {data.interview.hasTimeLimit === false
+                  ? "Untimed"
+                  : `${data.interview.durationMinutes} minutes`}
               </span>
             </div>
             <div>
@@ -404,8 +438,12 @@ export function CandidateInterviewPage() {
           <div className="rounded-xl bg-brand-ivory border border-brand-sage/80 p-4 flex gap-3 items-start text-xs text-brand-ink leading-relaxed">
             <ShieldCheck className="w-4 h-4 text-brand-eucalyptus shrink-0 mt-0.5" />
             <span>
-              Once you begin, the session timer starts and SkillVal records
-              paste actions in answer fields, tab visibility changes
+              Once you begin,{" "}
+              {data.interview.hasTimeLimit === false
+                ? "your session start time is logged"
+                : "the session timer starts"}{" "}
+              and SkillVal records copy and paste actions, tab visibility
+              changes, window focus loss
               {data.interview.requireFullscreen
                 ? ", and fullscreen transitions"
                 : ""}
@@ -503,44 +541,55 @@ export function CandidateInterviewPage() {
   return (
     <div className="min-h-screen bg-brand-ivory flex flex-col">
       {/* Top Assessment Header */}
-      <header className="bg-white border-b border-brand-sage/60 px-4 sm:px-8 py-3.5 sticky top-0 z-20">
-        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
+      <header className="bg-white border-b border-brand-sage/60 px-4 sm:px-8 py-3 sm:sticky sm:top-0 z-20">
+        <div className="max-w-5xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <BrandLogo compact />
             <div className="min-w-0">
               <h1 className="text-sm font-semibold text-brand-slate truncate">
                 {data.interview.title}
               </h1>
-              <p className="text-xs text-brand-muted truncate">
+              <p className="text-xs text-brand-muted truncate tabular-nums">
                 {data.candidate.fullName} · Question {currentIndex + 1} of{" "}
-                {totalQuestions}
+                {totalQuestions} · {answeredCount}/{totalQuestions} answered
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
-            {data.interview.requireFullscreen && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowInstructions((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-brand-sage text-xs font-medium text-brand-slate hover:bg-brand-pale/40 transition-colors whitespace-nowrap shrink-0"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              Instructions
+            </button>
+
+            {data.interview.requireFullscreen && fullscreenSupported && (
               <button
                 type="button"
                 onClick={() =>
                   document.documentElement.requestFullscreen?.().catch(() => {})
                 }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-brand-sage text-xs text-brand-slate hover:bg-brand-pale/40"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-brand-sage text-xs font-medium text-brand-slate hover:bg-brand-pale/40 transition-colors whitespace-nowrap shrink-0"
               >
                 <Maximize2 className="w-3.5 h-3.5" />
                 Fullscreen
               </button>
             )}
 
-            <div className="flex items-center gap-1.5 font-mono tabular-nums text-sm font-semibold text-brand-slate bg-brand-ivory border border-brand-sage/70 px-3 py-1.5 rounded-lg">
+            <div className="flex items-center gap-1.5 font-mono tabular-nums text-xs sm:text-sm font-semibold text-brand-slate bg-brand-ivory border border-brand-sage/70 px-3 py-1.5 rounded-lg whitespace-nowrap shrink-0">
               <Clock className="w-4 h-4 text-brand-eucalyptus" />
-              {formatTimer(remainingSeconds)}
+              {data.interview.hasTimeLimit === false
+                ? "Untimed"
+                : formatTimer(remainingSeconds)}
             </div>
 
             <button
               type="button"
               onClick={() => setShowSubmitModal(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-brand-eucalyptus text-white text-xs font-medium hover:bg-brand-eucalyptus/90 transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-eucalyptus text-white text-xs font-medium hover:bg-brand-eucalyptus/90 transition-colors whitespace-nowrap shrink-0"
             >
               <Send className="w-3.5 h-3.5" />
               Submit Interview
@@ -549,7 +598,7 @@ export function CandidateInterviewPage() {
         </div>
 
         {/* Progress Bar */}
-        <div className="max-w-5xl mx-auto mt-3">
+        <div className="max-w-5xl mx-auto mt-2.5">
           <div className="w-full h-1.5 bg-brand-pale rounded-full overflow-hidden">
             <div
               className="h-full bg-brand-eucalyptus transition-all duration-200"
@@ -563,10 +612,53 @@ export function CandidateInterviewPage() {
             />
           </div>
         </div>
+
+        {showInstructions && (
+          <div className="max-w-5xl mx-auto mt-3 pt-3 border-t border-brand-pale text-xs text-brand-ink space-y-1">
+            <p className="font-semibold text-brand-slate">
+              Candidate Instructions:
+            </p>
+            <p className="leading-relaxed">{data.interview.instructions}</p>
+            {data.interview.interviewRequirements && (
+              <p className="text-brand-muted leading-relaxed pt-1">
+                Requirements: {data.interview.interviewRequirements}
+              </p>
+            )}
+          </div>
+        )}
       </header>
 
       {/* Main Question Editor */}
-      <main className="flex-1 max-w-4xl w-full mx-auto p-4 sm:p-8 space-y-6">
+      <main className="flex-1 max-w-3xl w-full mx-auto px-4 py-6 sm:px-6 sm:py-8 space-y-5">
+        {totalQuestions > 1 && (
+          <nav
+            aria-label="Question navigator"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {data.questions.map((q, idx) => {
+              const isCurrent = idx === currentIndex;
+              const isAnswered = (drafts[`q_${q.id}`] || "").trim().length > 0;
+              return (
+                <button
+                  key={q.id}
+                  type="button"
+                  disabled={saving}
+                  onClick={() => goToQuestion(idx)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-mono tabular-nums font-medium border transition-colors duration-150 whitespace-nowrap shrink-0 ${
+                    isCurrent
+                      ? "bg-brand-slate text-white border-brand-slate"
+                      : isAnswered
+                        ? "bg-brand-pale/70 text-brand-slate border-brand-eucalyptus/50 hover:bg-brand-pale"
+                        : "bg-white text-brand-muted border-brand-sage/70 hover:text-brand-slate hover:bg-brand-pale/30"
+                  }`}
+                >
+                  Q{idx + 1}
+                </button>
+              );
+            })}
+          </nav>
+        )}
+
         {error && (
           <div className="p-3.5 rounded-xl bg-brand-terracotta/10 border border-brand-terracotta/30 text-xs text-brand-terracotta">
             {error}
@@ -575,10 +667,10 @@ export function CandidateInterviewPage() {
 
         {currentQuestion && (
           <div className="bg-white border border-brand-sage/60 rounded-xl p-6 sm:p-8 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-brand-pale">
               <div className="flex items-center gap-2.5 text-xs text-brand-muted">
                 <span className="font-semibold text-brand-slate font-mono tabular-nums">
-                  Question {currentIndex + 1} / {totalQuestions}
+                  Question {currentIndex + 1} of {totalQuestions}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{currentQuestion.skillTag}</span>
@@ -586,13 +678,28 @@ export function CandidateInterviewPage() {
               <StatusBadge value={currentQuestion.questionType} />
             </div>
 
-            <h2 className="text-lg sm:text-xl font-medium text-brand-ink leading-relaxed">
+            <h2
+              onCopy={() => {
+                recordIntegrityEvent(
+                  "copy",
+                  `Copied prompt text on Question ${currentIndex + 1}`
+                );
+              }}
+              className="text-lg sm:text-xl font-medium text-brand-ink leading-relaxed"
+            >
               {currentQuestion.prompt}
             </h2>
 
             <div className="space-y-2">
+              <label
+                htmlFor="candidate-primary-answer"
+                className="block text-xs font-semibold text-brand-slate"
+              >
+                Your Written Response
+              </label>
               <textarea
-                rows={9}
+                id="candidate-primary-answer"
+                rows={10}
                 value={primaryDraft}
                 onChange={(e) =>
                   setDrafts((prev) => ({
@@ -600,6 +707,16 @@ export function CandidateInterviewPage() {
                     [`q_${currentQuestion.id}`]: e.target.value,
                   }))
                 }
+                onCopy={() => {
+                  const selectedLen =
+                    window.getSelection()?.toString().length || 0;
+                  recordIntegrityEvent(
+                    "copy",
+                    `Copied ${selectedLen} characters from Question ${
+                      currentIndex + 1
+                    }`
+                  );
+                }}
                 onPaste={(e) => {
                   const pastedLen =
                     e.clipboardData?.getData("text")?.length || 0;
@@ -611,31 +728,31 @@ export function CandidateInterviewPage() {
                   );
                 }}
                 placeholder="Write a clear, structured response explaining your reasoning, approach, and trade-offs..."
-                className="w-full px-4 py-3 rounded-xl bg-brand-ivory/40 border border-brand-sage text-brand-ink text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-brand-eucalyptus/40 focus:border-brand-eucalyptus"
+                className="w-full min-h-[220px] px-4 py-3.5 rounded-xl bg-brand-ivory/40 border border-brand-sage text-brand-ink text-sm sm:text-[15px] leading-relaxed focus:bg-white transition-colors"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-brand-muted tabular-nums">
-                <span>{primaryWords} words</span>
-                <span>{lastSavedText}</span>
+                <span className="font-mono">{primaryWords} words</span>
+                <span>{lastSavedText || "Responses save on navigation or manual save"}</span>
               </div>
             </div>
 
             {/* Adaptive Follow-Up Section */}
             {canCheckFollowUp && (
-              <div className="pt-2 border-t border-brand-pale flex flex-wrap items-center justify-between gap-3">
+              <div className="pt-3 border-t border-brand-pale flex flex-wrap items-center justify-between gap-3">
                 <p className="text-xs text-brand-muted">
-                  Once your answer is written, check if a brief clarifying
+                  Once your response is ready, check whether a brief clarifying
                   follow-up question applies.
                 </p>
                 <button
                   type="button"
                   onClick={handleCheckFollowUp}
                   disabled={checkingFollowUp || primaryWords < 5}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale transition-colors disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" />
                   {checkingFollowUp
-                    ? "Evaluating Response..."
+                    ? "Checking Follow-Up..."
                     : "Save & Check Follow-up"}
                 </button>
               </div>
@@ -646,7 +763,7 @@ export function CandidateInterviewPage() {
                 <div className="text-xs font-semibold text-brand-eucalyptus">
                   Adaptive Follow-Up Question
                 </div>
-                <p className="text-sm font-medium text-brand-slate">
+                <p className="text-sm font-medium text-brand-slate leading-relaxed">
                   {activeFollowUp.followUpPrompt}
                 </p>
                 <textarea
@@ -658,6 +775,16 @@ export function CandidateInterviewPage() {
                       [`followup_${activeFollowUp.id}`]: e.target.value,
                     }))
                   }
+                  onCopy={() => {
+                    const selectedLen =
+                      window.getSelection()?.toString().length || 0;
+                    recordIntegrityEvent(
+                      "copy",
+                      `Copied ${selectedLen} characters from follow-up for Question ${
+                        currentIndex + 1
+                      }`
+                    );
+                  }}
                   onPaste={(e) => {
                     const pastedLen =
                       e.clipboardData?.getData("text")?.length || 0;
@@ -669,19 +796,19 @@ export function CandidateInterviewPage() {
                     );
                   }}
                   placeholder="Write your brief follow-up response..."
-                  className="w-full px-4 py-3 rounded-xl bg-brand-ivory/40 border border-brand-sage text-brand-ink text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-brand-eucalyptus/40"
+                  className="w-full px-4 py-3 rounded-xl bg-brand-ivory/40 border border-brand-sage text-brand-ink text-sm leading-relaxed focus:bg-white transition-colors"
                 />
               </div>
             )}
 
             {/* Bottom Action Bar */}
-            <div className="pt-4 border-t border-brand-pale flex flex-wrap items-center justify-between gap-3">
+            <div className="pt-4 border-t border-brand-pale flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   disabled={currentIndex === 0 || saving}
                   onClick={() => goToQuestion(currentIndex - 1)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white border border-brand-sage text-brand-slate text-xs font-medium hover:bg-brand-pale/40 disabled:opacity-40"
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 sm:py-2 rounded-lg bg-white border border-brand-sage text-brand-slate text-xs font-medium hover:bg-brand-pale/40 disabled:opacity-40 whitespace-nowrap shrink-0 flex-1 sm:flex-initial"
                 >
                   <ChevronLeft className="w-4 h-4" />
                   Previous
@@ -690,7 +817,7 @@ export function CandidateInterviewPage() {
                   type="button"
                   disabled={saving}
                   onClick={() => saveCurrentResponses()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale disabled:opacity-50"
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 sm:py-2 rounded-lg bg-brand-pale/70 text-brand-slate border border-brand-sage text-xs font-medium hover:bg-brand-pale disabled:opacity-50 whitespace-nowrap shrink-0 flex-1 sm:flex-initial"
                 >
                   <Save className="w-3.5 h-3.5" />
                   {saving ? "Saving..." : "Save Response"}
@@ -702,7 +829,7 @@ export function CandidateInterviewPage() {
                   type="button"
                   disabled={saving}
                   onClick={() => goToQuestion(currentIndex + 1)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-brand-slate text-white text-xs font-medium hover:bg-brand-slate/90"
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 sm:py-2 rounded-lg bg-brand-slate text-white text-xs font-medium hover:bg-brand-slate/90 whitespace-nowrap shrink-0 w-full sm:w-auto"
                 >
                   Next Question
                   <ChevronRight className="w-4 h-4" />
@@ -711,7 +838,7 @@ export function CandidateInterviewPage() {
                 <button
                   type="button"
                   onClick={() => setShowSubmitModal(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-brand-eucalyptus text-white text-xs font-medium hover:bg-brand-eucalyptus/90"
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 sm:py-2 rounded-lg bg-brand-eucalyptus text-white text-xs font-medium hover:bg-brand-eucalyptus/90 whitespace-nowrap shrink-0 w-full sm:w-auto"
                 >
                   Review &amp; Submit
                   <Send className="w-3.5 h-3.5" />

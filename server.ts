@@ -3,6 +3,8 @@ import express from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import rateLimit from "express-rate-limit";
+import { sql } from "drizzle-orm";
+import { db } from "./src/db/index.ts";
 import authRoutes from "./src/server/routes/auth.ts";
 import interviewRoutes from "./src/server/routes/interviews.ts";
 import reportRoutes from "./src/server/routes/reports.ts";
@@ -31,8 +33,18 @@ async function startServer() {
     legacyHeaders: false,
   });
 
-  app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, service: "SkillVal API" });
+  app.get("/api/health", async (_req, res) => {
+    try {
+      await db.execute(sql`SELECT 1`);
+      res.json({ ok: true, service: "SkillVal API", database: "connected" });
+    } catch (err) {
+      console.error("Healthcheck DB error:", err);
+      res.status(503).json({
+        ok: false,
+        service: "SkillVal API",
+        database: "unavailable",
+      });
+    }
   });
 
   app.use("/api/auth", authLimiter, authRoutes);
@@ -40,10 +52,26 @@ async function startServer() {
   app.use("/api/interviews", interviewRoutes);
   app.use("/api", reportRoutes);
 
+  // Return JSON 404 for unknown API paths instead of falling through to SPA HTML
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
   if (process.env.NODE_ENV === "production") {
     const distDir = path.resolve(__dirname, "dist");
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        maxAge: "7d",
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith(".html")) {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        },
+      })
+    );
     app.get("*", (_req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distDir, "index.html"));
     });
   } else {

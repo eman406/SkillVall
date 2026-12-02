@@ -67,7 +67,9 @@ router.get("/candidates", requireRecruiter, async (req: AuthRequest, res) => {
           .where(eq(integrityEvents.sessionId, r.sessionId));
 
         const signalCount = events.filter((e) =>
-          ["paste", "tab_hidden", "fullscreen_exit"].includes(e.eventType)
+          ["copy", "paste", "tab_hidden", "window_blur", "fullscreen_exit"].includes(
+            e.eventType
+          )
         ).length;
 
         return {
@@ -154,13 +156,90 @@ router.get("/reports/:sessionId", requireRecruiter, async (req: AuthRequest, res
       .where(eq(recruiterReviews.sessionId, sessionId))
       .limit(1);
 
+    const copyCount = events.filter((e) => e.eventType === "copy").length;
+    const pasteCount = events.filter((e) => e.eventType === "paste").length;
+    const tabHiddenCount = events.filter(
+      (e) => e.eventType === "tab_hidden"
+    ).length;
+    const windowBlurCount = events.filter(
+      (e) => e.eventType === "window_blur"
+    ).length;
+    const fullscreenExitCount = events.filter(
+      (e) => e.eventType === "fullscreen_exit"
+    ).length;
+
+    const indicatorEventsCount =
+      copyCount +
+      pasteCount +
+      tabHiddenCount +
+      windowBlurCount +
+      fullscreenExitCount;
+
+    const neutralNotes: string[] = [];
+    if (tabHiddenCount > 0 || windowBlurCount > 0) {
+      neutralNotes.push("Browser focus was lost during the interview.");
+    }
+    if (pasteCount > 0) {
+      neutralNotes.push("Clipboard paste action occurred in a response field.");
+    }
+    if (copyCount > 0) {
+      neutralNotes.push("Clipboard copy action occurred during the interview.");
+    }
+    if (fullscreenExitCount > 0) {
+      neutralNotes.push("Fullscreen mode was exited during the interview.");
+    }
+    if (neutralNotes.length === 0) {
+      neutralNotes.push(
+        "No clipboard, tab-visibility, window-focus, or fullscreen-exit events were recorded during this session."
+      );
+    }
+
+    // Ensure session start and submission timestamps always appear in the chronological timeline
+    const timelineEvents = [...events];
+    if (
+      sessionRow.startedAt &&
+      !timelineEvents.some((e) => e.eventType === "session_started")
+    ) {
+      timelineEvents.push({
+        id: -1,
+        sessionId,
+        candidateId: sessionRow.candidateId,
+        interviewId: sessionRow.interviewId,
+        questionId: null,
+        eventType: "session_started",
+        details: "Written interview session started",
+        occurredAt: sessionRow.startedAt,
+      });
+    }
+    if (
+      sessionRow.submittedAt &&
+      !timelineEvents.some((e) => e.eventType === "session_submitted")
+    ) {
+      timelineEvents.push({
+        id: -2,
+        sessionId,
+        candidateId: sessionRow.candidateId,
+        interviewId: sessionRow.interviewId,
+        questionId: null,
+        eventType: "session_submitted",
+        details: "Candidate submitted written interview responses",
+        occurredAt: sessionRow.submittedAt,
+      });
+    }
+    timelineEvents.sort(
+      (a, b) =>
+        new Date(a.occurredAt).getTime() - new Date(b.occurredAt).getTime()
+    );
+
     const integritySummary = {
-      pasteCount: events.filter((e) => e.eventType === "paste").length,
-      tabHiddenCount: events.filter((e) => e.eventType === "tab_hidden").length,
-      fullscreenExitCount: events.filter(
-        (e) => e.eventType === "fullscreen_exit"
-      ).length,
-      totalEvents: events.length,
+      copyCount,
+      pasteCount,
+      tabHiddenCount,
+      windowBlurCount,
+      fullscreenExitCount,
+      indicatorCount: indicatorEventsCount,
+      totalEvents: timelineEvents.length,
+      neutralSummary: neutralNotes,
     };
 
     return res.json({
@@ -169,7 +248,7 @@ router.get("/reports/:sessionId", requireRecruiter, async (req: AuthRequest, res
       interview,
       questions,
       answers: sessionAnswers,
-      integrityEvents: events,
+      integrityEvents: timelineEvents,
       integritySummary,
       evaluation: evaluation || null,
       review: review || {
@@ -259,6 +338,7 @@ router.post("/reports/:sessionId/evaluate", requireRecruiter, async (req: AuthRe
     const evalResult = await evaluateCandidateSession({
       jobTitle: interview.title,
       experienceLevel: interview.experienceLevel,
+      interviewRequirements: interview.interviewRequirements,
       requiredSkills: interview.requiredSkills,
       rubricWeights: interview.rubricWeights,
       answers: evaluableItems,
@@ -310,13 +390,15 @@ router.post("/reports/:sessionId/evaluate", requireRecruiter, async (req: AuthRe
       .set({ status: "evaluated", evaluationError: null })
       .where(eq(candidateSessions.id, sessionId));
 
-    return res.json({ evaluation: savedEval });
-  } catch (err) {
-    console.error("Manual evaluation error:", err);
-    return res.status(500).json({
-      error:
-        err instanceof Error ? err.message : "Failed to evaluate submission.",
+    return res.json({
+      evaluation: savedEval,
     });
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : "Failed to evaluate submission.";
+    const status = msg.includes("503") ? 503 : 500;
+    console.error("Manual evaluation error:", err);
+    return res.status(status).json({ error: msg });
   }
 });
 

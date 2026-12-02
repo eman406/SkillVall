@@ -1,47 +1,86 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { z } from "zod";
 import type { QuestionEvaluationItem, RubricWeights } from "../db/schema.ts";
 
 const GEMINI_MODEL = "gemini-4-hydrogen";
 const FALLBACK_GEMINI_MODEL = "gemini-3.1-flash-lite";
 
-function isTransientHighDemandError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     msg.includes("503") ||
-    msg.includes("UNAVAILABLE") ||
+    msg.includes("502") ||
+    msg.includes("504") ||
+    msg.includes("500") ||
+    msg.includes("unavailable") ||
     msg.includes("high demand") ||
     msg.includes("429") ||
-    msg.includes("RESOURCE_EXHAUSTED")
+    msg.includes("resource_exhausted") ||
+    msg.includes("empty response") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("failed schema validation") ||
+    msg.includes("did not match the expected") ||
+    msg.includes("unexpected token") ||
+    msg.includes("json")
   );
 }
 
 function formatGeminiError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
   if (
-    raw.includes("503") ||
-    raw.includes("UNAVAILABLE") ||
-    raw.includes("high demand")
+    lower.includes("503") ||
+    lower.includes("unavailable") ||
+    lower.includes("high demand")
   ) {
-    return "The Gemini AI model is temporarily experiencing high demand (503). Please try again in a moment or use Demo Mode templates.";
+    return "The Gemini AI model is temporarily experiencing high demand (503). Please try again in a moment or use Demo Mode.";
+  }
+  if (lower.includes("429") || lower.includes("resource_exhausted")) {
+    return "Gemini API rate limit temporarily reached (429). Please wait a moment and try again or use Demo Mode.";
   }
   return raw || "AI request failed.";
 }
 
-async function generateWithFallback(
-  ai: GoogleGenAI,
-  requestFactory: (model: string) => Promise<{ text?: string }>
-): Promise<{ text: string; modelUsed: string }> {
+function parseGeminiJson(rawText: string): unknown {
+  let cleaned = rawText.trim();
+  // Strip optional markdown code fences if a fallback model adds them
+  const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenceMatch) {
+    cleaned = fenceMatch[1].trim();
+  }
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error("Model returned non-JSON output.");
+  }
+}
+
+async function generateWithFallback<T>(
+  _ai: GoogleGenAI,
+  requestFactory: (model: string) => Promise<{ text?: string }>,
+  parseAndValidate: (rawText: string) => T
+): Promise<{ data: T; modelUsed: string }> {
   const attempts = [
     { model: GEMINI_MODEL, delayMs: 0 },
-    { model: GEMINI_MODEL, delayMs: 800 },
-    { model: FALLBACK_GEMINI_MODEL, delayMs: 400 },
+    { model: GEMINI_MODEL, delayMs: 1200 },
+    { model: FALLBACK_GEMINI_MODEL, delayMs: 600 },
+    { model: FALLBACK_GEMINI_MODEL, delayMs: 1800 },
+    { model: GEMINI_MODEL, delayMs: 2500 },
   ];
 
   let lastError: unknown;
-  for (const attempt of attempts) {
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
     if (attempt.delayMs > 0) {
-      await new Promise((r) => setTimeout(r, attempt.delayMs));
+      const jitter = Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, attempt.delayMs + jitter));
     }
     try {
       const response = await requestFactory(attempt.model);
@@ -49,14 +88,15 @@ async function generateWithFallback(
       if (!rawText) {
         throw new Error(`Empty response returned from ${attempt.model}.`);
       }
-      return { text: rawText, modelUsed: attempt.model };
+      const data = parseAndValidate(rawText);
+      return { data, modelUsed: attempt.model };
     } catch (err) {
       lastError = err;
-      if (!isTransientHighDemandError(err)) {
+      if (!isRetryableGeminiError(err) || i === attempts.length - 1) {
         throw err;
       }
       console.warn(
-        `Transient AI demand error on ${attempt.model}, retrying/falling back:`,
+        `Retryable Gemini error on ${attempt.model} (attempt ${i + 1}/${attempts.length}):`,
         err instanceof Error ? err.message : err
       );
     }
@@ -89,56 +129,115 @@ export function getAiStatus() {
 
 // ---------- Zod Validation Schemas ----------
 
+function normalizeQuestionType(val: unknown): "technical" | "competency" {
+  return String(val ?? "")
+    .toLowerCase()
+    .includes("comp")
+    ? "competency"
+    : "technical";
+}
+
 const GeneratedQuestionsSchema = z.object({
   questions: z
     .array(
       z.object({
-        questionType: z.enum(["technical", "competency"]),
-        prompt: z.string().min(15),
-        skillTag: z.string().min(2),
-        expectedCriteria: z.string().min(15),
+        questionType: z
+          .union([z.string(), z.undefined()])
+          .transform((v) => normalizeQuestionType(v)),
+        prompt: z.string().trim().min(5),
+        skillTag: z
+          .string()
+          .trim()
+          .nullish()
+          .transform((v) => (v && v.length >= 2 ? v : "General Competency")),
+        expectedCriteria: z
+          .string()
+          .trim()
+          .nullish()
+          .transform((v) =>
+            v && v.length >= 5
+              ? v
+              : "Clear reasoning, technical accuracy, and structured explanation."
+          ),
       })
     )
     .min(1),
 });
 
-export type GeneratedQuestionDraft = z.infer<
-  typeof GeneratedQuestionsSchema
->["questions"][number];
+export type GeneratedQuestionDraft = {
+  questionType: "technical" | "competency";
+  prompt: string;
+  skillTag: string;
+  expectedCriteria: string;
+};
 
 const FollowUpDecisionSchema = z.object({
-  shouldAskFollowUp: z.boolean(),
-  followUpQuestion: z.string().nullable(),
-  rationale: z.string(),
+  shouldAskFollowUp: z.coerce.boolean(),
+  followUpQuestion: z.string().nullish().transform((v) => v?.trim() || null),
+  rationale: z.string().nullish().transform((v) => v?.trim() || ""),
+});
+
+const EvaluationItemRawSchema = z.object({
+  answerId: z.coerce.number().optional(),
+  technicalAccuracy: z.coerce.number().catch(0),
+  relevance: z.coerce.number().catch(0),
+  completeness: z.coerce.number().catch(0),
+  conceptualUnderstanding: z.coerce.number().catch(0),
+  explanation: z
+    .string()
+    .nullish()
+    .transform((v) => v?.trim() || "Evaluated against role rubric criteria."),
+  evidenceQuote: z
+    .string()
+    .nullish()
+    .transform((v) => v?.trim() || "(No verbatim quote cited)"),
+  strengths: z
+    .array(z.string().trim())
+    .nullish()
+    .transform((arr) => (arr || []).filter(Boolean)),
+  improvements: z
+    .array(z.string().trim())
+    .nullish()
+    .transform((arr) => (arr || []).filter(Boolean)),
 });
 
 const EvaluationResponseSchema = z.object({
-  questionEvaluations: z.array(
-    z.object({
-      answerId: z.number().int(),
-      technicalAccuracy: z.number().min(0).max(100),
-      relevance: z.number().min(0).max(100),
-      completeness: z.number().min(0).max(100),
-      conceptualUnderstanding: z.number().min(0).max(100),
-      explanation: z.string().min(10),
-      evidenceQuote: z.string(),
-      strengths: z.array(z.string()),
-      improvements: z.array(z.string()),
-    })
-  ),
-  summaryExplanation: z.string().min(20),
-  strengths: z.array(z.string()).min(1),
-  areasForImprovement: z.array(z.string()).min(1),
+  questionEvaluations: z.array(EvaluationItemRawSchema).default([]),
+  summaryExplanation: z
+    .string()
+    .nullish()
+    .transform(
+      (v) =>
+        v?.trim() ||
+        "Candidate responses were evaluated against the configured role rubric."
+    ),
+  strengths: z
+    .array(z.string().trim())
+    .nullish()
+    .transform((arr) => (arr || []).filter(Boolean)),
+  areasForImprovement: z
+    .array(z.string().trim())
+    .nullish()
+    .transform((arr) => (arr || []).filter(Boolean)),
 });
+
+function clampScore(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
 
 // ---------- 1. Question Generation ----------
 
 export async function generateInterviewQuestions(params: {
   title: string;
   jobDescription: string;
+  interviewRequirements?: string;
   requiredSkills: string[];
   experienceLevel: string;
+  questionDifficulty?: string;
+  scenarioPreference?: string;
   questionCount: number;
+  variationSeed?: string;
   useDemoMode?: boolean;
 }): Promise<{
   questions: GeneratedQuestionDraft[];
@@ -158,75 +257,232 @@ export async function generateInterviewQuestions(params: {
     );
   }
 
+  const difficulty = params.questionDifficulty || "standard";
+  const scenarioMode = params.scenarioPreference || "scenario_focused";
+  const scenarioGuidance =
+    scenarioMode === "scenario_focused"
+      ? "Prioritize realistic, scenario-based applied prompts (production incidents, trade-off decisions, debugging ambiguous symptoms, design constraints, stakeholder conflicts) instead of textbook definitions or generic recall questions."
+      : "Combine applied scenario-based prompts with structured conceptual reasoning questions that probe real understanding beyond definitions.";
+
   try {
-    const { text: rawText } = await generateWithFallback(ai, (model) =>
-      ai.models.generateContent({
-        model,
-        contents: `Create exactly ${params.questionCount} written interview questions for:
+    const { data: validated } = await generateWithFallback(
+      ai,
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: `Create exactly ${params.questionCount} written interview questions for:
 Job Title: ${params.title}
 Experience Level: ${params.experienceLevel}
+Question Difficulty / Competency Depth: ${difficulty}
+Scenario Preference: ${scenarioMode}
 Required Skills: ${params.requiredSkills.join(", ")}
 Job Description:
 ${params.jobDescription}
-
-Include a balanced mix of "technical" and "competency" questions calibrated to ${params.experienceLevel} level.
-Focus on written explanation, reasoning, debugging methodology, architecture trade-offs, and applied scenarios (no coding IDE required).`,
-        config: {
-          systemInstruction:
-            "You are an expert technical and competency assessment designer for SkillVal. Return structured, unambiguous written interview questions.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              questions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    questionType: {
-                      type: Type.STRING,
-                      description: "Either 'technical' or 'competency'.",
+${
+  params.interviewRequirements?.trim()
+    ? `\nSpecific Interview Requirements:\n${params.interviewRequirements.trim()}\n`
+    : ""
+}${
+  params.variationSeed
+    ? `\nVariation Directive (${params.variationSeed}): Generate fresh, distinct scenarios and angles rather than generic boilerplate prompts.\n`
+    : ""
+}
+Include a balanced mix of "technical" and "competency" questions calibrated to ${params.experienceLevel} experience and ${difficulty} difficulty.
+${scenarioGuidance}
+All prompts must be answerable via thoughtful written explanation (no coding IDE required).`,
+          config: {
+            ...(model === GEMINI_MODEL
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction:
+              "You are an expert technical and competency assessment designer for SkillVal. Design authentic, scenario-driven written interview questions that reveal real practical reasoning and judgment rather than rote memorization.",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      questionType: {
+                        type: Type.STRING,
+                        description: "Either 'technical' or 'competency'.",
+                      },
+                      prompt: {
+                        type: Type.STRING,
+                        description:
+                          "Clear scenario-based written interview question prompt.",
+                      },
+                      skillTag: {
+                        type: Type.STRING,
+                        description: "Specific skill or competency assessed.",
+                      },
+                      expectedCriteria: {
+                        type: Type.STRING,
+                        description:
+                          "Concise rubric criteria describing what a strong response demonstrates.",
+                      },
                     },
-                    prompt: {
-                      type: Type.STRING,
-                      description: "Clear written interview question prompt.",
-                    },
-                    skillTag: {
-                      type: Type.STRING,
-                      description: "Specific skill or competency assessed.",
-                    },
-                    expectedCriteria: {
-                      type: Type.STRING,
-                      description:
-                        "Concise rubric criteria describing what a strong response demonstrates.",
-                    },
+                    required: [
+                      "questionType",
+                      "prompt",
+                      "skillTag",
+                      "expectedCriteria",
+                    ],
                   },
-                  required: [
-                    "questionType",
-                    "prompt",
-                    "skillTag",
-                    "expectedCriteria",
-                  ],
                 },
               },
+              required: ["questions"],
             },
-            required: ["questions"],
           },
-        },
-      })
+        }),
+      (rawText) => {
+        const parsed = GeneratedQuestionsSchema.safeParse(
+          parseGeminiJson(rawText)
+        );
+        if (!parsed.success) {
+          throw new Error(
+            "AI response did not match the expected question schema."
+          );
+        }
+        return parsed.data;
+      }
     );
 
-    const parsed = GeneratedQuestionsSchema.safeParse(JSON.parse(rawText));
-    if (!parsed.success) {
-      throw new Error("AI response did not match the expected question schema.");
-    }
-
     return {
-      questions: parsed.data.questions.slice(0, params.questionCount),
+      questions: validated.questions.slice(0, params.questionCount),
       mode: "live_ai",
     };
   } catch (err) {
     console.error("Gemini question generation error:", err);
+    throw new Error(formatGeminiError(err));
+  }
+}
+
+export async function generateQuestionVariation(params: {
+  title: string;
+  jobDescription: string;
+  interviewRequirements?: string;
+  requiredSkills: string[];
+  experienceLevel: string;
+  questionDifficulty?: string;
+  scenarioPreference?: string;
+  currentPrompt: string;
+  questionType: "technical" | "competency";
+  skillTag: string;
+  useDemoMode?: boolean;
+}): Promise<{
+  question: GeneratedQuestionDraft;
+  mode: "live_ai" | "demo_mode";
+}> {
+  const ai = getGeminiClient();
+
+  if (!ai) {
+    if (params.useDemoMode) {
+      const variants = buildDemoQuestions({
+        title: params.title,
+        interviewRequirements: params.interviewRequirements,
+        requiredSkills: [params.skillTag, ...params.requiredSkills],
+        experienceLevel: params.experienceLevel,
+        questionDifficulty: params.questionDifficulty,
+        scenarioPreference: params.scenarioPreference,
+        questionCount: 3,
+        variationOffset: Math.floor(Math.random() * 4) + 1,
+      });
+      const candidate =
+        variants.find((v) => v.prompt !== params.currentPrompt) || variants[0];
+      return {
+        question: {
+          questionType: params.questionType,
+          skillTag: params.skillTag,
+          prompt: candidate.prompt,
+          expectedCriteria: candidate.expectedCriteria,
+        },
+        mode: "demo_mode",
+      };
+    }
+    throw new Error(
+      "GEMINI_API_KEY is not configured in server secrets. Configure GEMINI_API_KEY or choose Demo Mode."
+    );
+  }
+
+  try {
+    const { data: validated } = await generateWithFallback(
+      ai,
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: `Generate ONE alternative scenario-based written interview question for:
+Job Title: ${params.title}
+Experience Level: ${params.experienceLevel}
+Question Difficulty: ${params.questionDifficulty || "standard"}
+Question Type: ${params.questionType}
+Target Skill Tag: ${params.skillTag}
+${
+  params.interviewRequirements?.trim()
+    ? `Interview Requirements: ${params.interviewRequirements.trim()}\n`
+    : ""
+}
+Existing Question to Replace (do NOT repeat the same scenario):
+${params.currentPrompt}
+
+Create a distinctly different real-world scenario assessing the same competency (${params.skillTag}) at comparable rigor.`,
+          config: {
+            ...(model === GEMINI_MODEL
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction:
+              "You are an expert assessment designer for SkillVal. Return one alternative scenario-based written interview question inside the questions array.",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      questionType: { type: Type.STRING },
+                      prompt: { type: Type.STRING },
+                      skillTag: { type: Type.STRING },
+                      expectedCriteria: { type: Type.STRING },
+                    },
+                    required: [
+                      "questionType",
+                      "prompt",
+                      "skillTag",
+                      "expectedCriteria",
+                    ],
+                  },
+                },
+              },
+              required: ["questions"],
+            },
+          },
+        }),
+      (rawText) => {
+        const parsed = GeneratedQuestionsSchema.safeParse(
+          parseGeminiJson(rawText)
+        );
+        if (!parsed.success || parsed.data.questions.length === 0) {
+          throw new Error(
+            "AI response did not match the expected question schema."
+          );
+        }
+        return parsed.data;
+      }
+    );
+
+    return {
+      question: {
+        ...validated.questions[0],
+        questionType: params.questionType,
+      },
+      mode: "live_ai",
+    };
+  } catch (err) {
+    console.error("Gemini variation error:", err);
     throw new Error(formatGeminiError(err));
   }
 }
@@ -264,41 +520,50 @@ export async function generateAdaptiveFollowUp(params: {
   }
 
   try {
-    const { text: rawText } = await generateWithFallback(ai, (model) =>
-      ai.models.generateContent({
-        model,
-        contents: `Role: ${params.jobTitle} (${params.experienceLevel})
+    const { data: decision } = await generateWithFallback(
+      ai,
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: `Role: ${params.jobTitle} (${params.experienceLevel})
 Skills: ${params.requiredSkills.join(", ")}
 Original Question: ${params.originalQuestion}
 Assessment Criteria: ${params.expectedCriteria}
 Candidate Response:
 ${params.candidateResponse}`,
-        config: {
-          systemInstruction:
-            "You are conducting a structured written interview for SkillVal. Review the candidate's response to determine whether ONE concise (1-2 sentence) follow-up question would meaningfully clarify a vague point, probe trade-offs, or verify deeper understanding directly relevant to the job requirements. If the response is already thorough and clear, set shouldAskFollowUp to false and followUpQuestion to null.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              shouldAskFollowUp: { type: Type.BOOLEAN },
-              followUpQuestion: { type: Type.STRING, nullable: true },
-              rationale: { type: Type.STRING },
+          config: {
+            ...(model === GEMINI_MODEL
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction:
+              "You are conducting a structured written interview for SkillVal. Review the candidate's response to determine whether ONE concise (1-2 sentence) follow-up question would meaningfully clarify a vague point, probe trade-offs, or verify deeper understanding directly relevant to the job requirements. If the response is already thorough and clear, set shouldAskFollowUp to false and followUpQuestion to null.",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                shouldAskFollowUp: { type: Type.BOOLEAN },
+                followUpQuestion: { type: Type.STRING, nullable: true },
+                rationale: { type: Type.STRING },
+              },
+              required: ["shouldAskFollowUp", "followUpQuestion", "rationale"],
             },
-            required: ["shouldAskFollowUp", "followUpQuestion", "rationale"],
           },
-        },
-      })
+        }),
+      (rawText) => {
+        const parsed = FollowUpDecisionSchema.safeParse(
+          parseGeminiJson(rawText)
+        );
+        if (!parsed.success) {
+          throw new Error("Follow-up decision failed schema validation.");
+        }
+        return parsed.data;
+      }
     );
-
-    const parsed = FollowUpDecisionSchema.safeParse(JSON.parse(rawText));
-    if (!parsed.success) {
-      return { shouldAskFollowUp: false, followUpQuestion: null, mode: "live_ai" };
-    }
 
     return {
       shouldAskFollowUp:
-        parsed.data.shouldAskFollowUp && Boolean(parsed.data.followUpQuestion),
-      followUpQuestion: parsed.data.followUpQuestion,
+        decision.shouldAskFollowUp && Boolean(decision.followUpQuestion),
+      followUpQuestion: decision.followUpQuestion,
       mode: "live_ai",
     };
   } catch (err) {
@@ -326,6 +591,7 @@ export interface EvaluableAnswerInput {
 export async function evaluateCandidateSession(params: {
   jobTitle: string;
   experienceLevel: string;
+  interviewRequirements?: string;
   requiredSkills: string[];
   rubricWeights: RubricWeights;
   answers: EvaluableAnswerInput[];
@@ -350,20 +616,40 @@ export async function evaluateCandidateSession(params: {
     );
   }
 
+  if (params.answers.length === 0) {
+    return {
+      overallScore: 0,
+      questionEvaluations: [],
+      summaryExplanation: "No written responses were submitted for evaluation.",
+      strengths: ["Session submitted."],
+      areasForImprovement: ["No written answers were recorded."],
+      evaluationMode: "live_ai",
+      modelUsed: GEMINI_MODEL,
+    };
+  }
+
   try {
-    const { text: rawText, modelUsed } = await generateWithFallback(
+    const { data: validated, modelUsed } = await generateWithFallback(
       ai,
       (model) =>
         ai.models.generateContent({
           model,
           contents: `Role: ${params.jobTitle} (${params.experienceLevel})
 Required Skills: ${params.requiredSkills.join(", ")}
+${
+  params.interviewRequirements?.trim()
+    ? `Interview Requirements: ${params.interviewRequirements.trim()}\n`
+    : ""
+}
+Provide thorough, evidence-backed rubric explanations grounded in the candidate's written response.
 
 Rubric Weights:
 - Technical Accuracy: ${params.rubricWeights.technicalAccuracy}%
 - Relevance: ${params.rubricWeights.relevance}%
 - Completeness: ${params.rubricWeights.completeness}%
 - Conceptual Understanding: ${params.rubricWeights.conceptualUnderstanding}%
+
+Evaluate ALL ${params.answers.length} items below and return one item in questionEvaluations for each exact answerId listed.
 
 Submitted Written Responses:
 ${params.answers
@@ -378,6 +664,9 @@ ${a.responseText.trim() || "(No response submitted)"}`
   )
   .join("\n\n")}`,
           config: {
+            ...(model === GEMINI_MODEL
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
             systemInstruction: `You are an objective competency evaluator for SkillVal.
 Evaluate each candidate response strictly against the question prompt, assessment criteria, and role requirements.
 FAIRNESS & EVIDENCE RULES:
@@ -385,7 +674,8 @@ FAIRNESS & EVIDENCE RULES:
 2. Include a brief verbatim quote from the candidate's response in evidenceQuote (or "(No response submitted)" if blank).
 3. Do not fabricate claims or skills unsupported by the written response.
 4. Do not evaluate candidates based on personal characteristics, demographics, or unrelated attributes.
-5. Score each criterion from 0 to 100. Keep explanations clear, specific, and supportive of human recruiter review.`,
+5. Score each criterion from 0 to 100. Keep explanations clear, specific, and supportive of human recruiter review.
+6. Always return valid JSON matching the schema, including non-empty strengths and areasForImprovement lists.`,
             responseMimeType: "application/json",
             responseSchema: {
               type: Type.OBJECT,
@@ -439,67 +729,134 @@ FAIRNESS & EVIDENCE RULES:
               ],
             },
           },
-        })
+        }),
+      (rawText) => {
+        const jsonObj = parseGeminiJson(rawText);
+        const parsed = EvaluationResponseSchema.safeParse(jsonObj);
+        if (!parsed.success) {
+          console.error(
+            "Gemini evaluation Zod issues:",
+            JSON.stringify(parsed.error.issues),
+            "Raw snippet:",
+            rawText.slice(0, 500)
+          );
+          throw new Error(
+            "Gemini evaluation output failed schema validation."
+          );
+        }
+        return parsed.data;
+      }
     );
-
-    const parsed = EvaluationResponseSchema.safeParse(JSON.parse(rawText));
-    if (!parsed.success) {
-      throw new Error("Gemini evaluation output failed schema validation.");
-    }
 
     const answerMap = new Map(params.answers.map((a) => [a.answerId, a]));
     const w = params.rubricWeights;
+    const matchedIds = new Set<number>();
 
-    const questionEvaluations: QuestionEvaluationItem[] =
-      parsed.data.questionEvaluations.map((ev) => {
-        const src = answerMap.get(ev.answerId);
-        const weighted = Math.round(
-          (ev.technicalAccuracy * w.technicalAccuracy +
-            ev.relevance * w.relevance +
-            ev.completeness * w.completeness +
-            ev.conceptualUnderstanding * w.conceptualUnderstanding) /
-            100
-        );
-        return {
-          answerId: ev.answerId,
-          questionId: src?.questionId ?? 0,
-          questionPrompt: src?.questionPrompt ?? "Interview Question",
-          isFollowUp: src?.isFollowUp ?? false,
-          score: Math.max(0, Math.min(100, weighted)),
-          technicalAccuracy: Math.max(
-            0,
-            Math.min(100, Math.round(ev.technicalAccuracy))
-          ),
-          relevance: Math.max(0, Math.min(100, Math.round(ev.relevance))),
-          completeness: Math.max(
-            0,
-            Math.min(100, Math.round(ev.completeness))
-          ),
-          conceptualUnderstanding: Math.max(
-            0,
-            Math.min(100, Math.round(ev.conceptualUnderstanding))
-          ),
-          explanation: ev.explanation,
-          evidenceQuote: ev.evidenceQuote,
-          strengths: ev.strengths,
-          improvements: ev.improvements,
-        };
+    const mappedItems: QuestionEvaluationItem[] = [];
+
+    validated.questionEvaluations.forEach((ev, idx) => {
+      const exactId =
+        ev.answerId !== undefined ? Math.round(ev.answerId) : undefined;
+      let src = exactId !== undefined ? answerMap.get(exactId) : undefined;
+      if (!src && params.answers[idx] && !matchedIds.has(params.answers[idx].answerId)) {
+        src = params.answers[idx];
+      }
+      if (!src) return;
+      if (matchedIds.has(src.answerId)) return;
+      matchedIds.add(src.answerId);
+
+      const isBlank = src.responseText.trim().length === 0;
+      const technicalAccuracy = isBlank ? 0 : clampScore(ev.technicalAccuracy);
+      const relevance = isBlank ? 0 : clampScore(ev.relevance);
+      const completeness = isBlank ? 0 : clampScore(ev.completeness);
+      const conceptualUnderstanding = isBlank
+        ? 0
+        : clampScore(ev.conceptualUnderstanding);
+
+      const weighted = Math.round(
+        (technicalAccuracy * w.technicalAccuracy +
+          relevance * w.relevance +
+          completeness * w.completeness +
+          conceptualUnderstanding * w.conceptualUnderstanding) /
+          100
+      );
+
+      mappedItems.push({
+        answerId: src.answerId,
+        questionId: src.questionId,
+        questionPrompt: src.questionPrompt,
+        isFollowUp: src.isFollowUp,
+        score: clampScore(weighted),
+        technicalAccuracy,
+        relevance,
+        completeness,
+        conceptualUnderstanding,
+        explanation: isBlank
+          ? "No written response was submitted for this prompt."
+          : ev.explanation,
+        evidenceQuote: isBlank ? "(No response submitted)" : ev.evidenceQuote,
+        strengths: ev.strengths.length > 0 ? ev.strengths : [],
+        improvements:
+          ev.improvements.length > 0
+            ? ev.improvements
+            : isBlank
+              ? ["Provide a written explanation addressing the prompt."]
+              : [],
       });
+    });
+
+    // Guarantee every answer has an evaluation entry even if the model omitted a blank item
+    for (const src of params.answers) {
+      if (!matchedIds.has(src.answerId)) {
+        const isBlank = src.responseText.trim().length === 0;
+        mappedItems.push({
+          answerId: src.answerId,
+          questionId: src.questionId,
+          questionPrompt: src.questionPrompt,
+          isFollowUp: src.isFollowUp,
+          score: 0,
+          technicalAccuracy: 0,
+          relevance: 0,
+          completeness: 0,
+          conceptualUnderstanding: 0,
+          explanation: isBlank
+            ? "No written response was submitted for this prompt."
+            : "This response was not scored in the AI batch; recruiter review is recommended.",
+          evidenceQuote: isBlank
+            ? "(No response submitted)"
+            : `"${src.responseText.trim().slice(0, 120)}"`,
+          strengths: [],
+          improvements: ["Review written response directly."],
+        });
+      }
+    }
+
+    const orderIndex = new Map(params.answers.map((a, i) => [a.answerId, i]));
+    mappedItems.sort(
+      (a, b) =>
+        (orderIndex.get(a.answerId) ?? 0) - (orderIndex.get(b.answerId) ?? 0)
+    );
 
     const overallScore =
-      questionEvaluations.length > 0
+      mappedItems.length > 0
         ? Math.round(
-            questionEvaluations.reduce((acc, q) => acc + q.score, 0) /
-              questionEvaluations.length
+            mappedItems.reduce((acc, q) => acc + q.score, 0) /
+              mappedItems.length
           )
         : 0;
 
     return {
       overallScore,
-      questionEvaluations,
-      summaryExplanation: parsed.data.summaryExplanation,
-      strengths: parsed.data.strengths,
-      areasForImprovement: parsed.data.areasForImprovement,
+      questionEvaluations: mappedItems,
+      summaryExplanation: validated.summaryExplanation,
+      strengths:
+        validated.strengths.length > 0
+          ? validated.strengths
+          : ["Written submission recorded for recruiter review."],
+      areasForImprovement:
+        validated.areasForImprovement.length > 0
+          ? validated.areasForImprovement
+          : ["Review individual question responses and follow-ups for depth."],
       evaluationMode: "live_ai",
       modelUsed,
     };
@@ -513,51 +870,60 @@ FAIRNESS & EVIDENCE RULES:
 
 function buildDemoQuestions(params: {
   title: string;
+  interviewRequirements?: string;
   requiredSkills: string[];
   experienceLevel: string;
+  questionDifficulty?: string;
+  scenarioPreference?: string;
   questionCount: number;
+  variationOffset?: number;
 }): GeneratedQuestionDraft[] {
   const skills =
     params.requiredSkills.length > 0
       ? params.requiredSkills
       : ["Problem Solving", "System Design", "Collaboration"];
+  const difficulty = params.questionDifficulty || "standard";
+  const reqHint = params.interviewRequirements?.trim()
+    ? ` Align your approach with: ${params.interviewRequirements.trim().slice(0, 120)}.`
+    : "";
 
   const templates: GeneratedQuestionDraft[] = [
     {
       questionType: "technical",
       skillTag: skills[0],
-      prompt: `[Demo Template] For a ${params.experienceLevel} ${params.title} role, describe how you design, validate, and maintain a reliable workflow involving ${skills[0]}. Which edge cases and trade-offs do you evaluate first?`,
-      expectedCriteria: `Demonstrates applied knowledge of ${skills[0]}, identifies edge cases, and explains architectural trade-offs.`,
+      prompt: `[Demo Scenario · ${difficulty}] You join a ${params.experienceLevel} ${params.title} team where a core workflow using ${skills[0]} experiences intermittent failures during peak usage. Walk through how you would isolate the root cause, evaluate trade-offs between quick mitigation and structural fixes, and verify reliability.${reqHint}`,
+      expectedCriteria: `Demonstrates structured ${skills[0]} troubleshooting, identifies edge cases, and justifies practical trade-offs.`,
     },
     {
       questionType: "competency",
-      skillTag: "Root Cause Analysis",
-      prompt: `[Demo Template] Describe a difficult technical or operational issue you diagnosed in a recent project. How did you isolate the root cause, align with stakeholders, and prevent recurrence?`,
-      expectedCriteria: `Demonstrates structured troubleshooting, clear communication, and durable prevention.`,
+      skillTag: "Root Cause & Stakeholder Alignment",
+      prompt: `[Demo Scenario · ${difficulty}] Describe a situation where a technical or operational issue forced you to balance competing priorities under a tight deadline. How did you communicate constraints to stakeholders and prevent the issue from recurring?`,
+      expectedCriteria: `Demonstrates structured diagnosis, transparent communication, and measurable prevention.`,
     },
     {
       questionType: "technical",
       skillTag: skills[1] ?? skills[0],
-      prompt: `[Demo Template] Suppose a system relying on ${skills[1] ?? skills[0]} degrades under increased load or changing requirements. How would you diagnose bottlenecks and choose between immediate mitigation and refactoring?`,
-      expectedCriteria: `Explains diagnostic signals, measurement criteria, and balanced mitigation decisions.`,
+      prompt: `[Demo Scenario · ${difficulty}] A product requirement introduces 5x higher data volume to a component built with ${skills[1] ?? skills[0]}. Explain the failure modes you anticipate, what telemetry you would inspect first, and how you would redesign the workflow safely.`,
+      expectedCriteria: `Identifies bottlenecks, observability signals, and scalable design decisions in ${skills[1] ?? skills[0]}.`,
     },
     {
       questionType: "competency",
       skillTag: "Decision-Making Under Ambiguity",
-      prompt: `[Demo Template] Tell us about a time you made an architectural or product trade-off with incomplete information. How did you communicate risks and evaluate the outcome?`,
-      expectedCriteria: `Articulates risks, trade-offs, and objective post-implementation reflection.`,
+      prompt: `[Demo Scenario · ${difficulty}] Imagine you must recommend an architecture or process direction for ${params.title} while key requirements are still evolving. How would you document assumptions, keep options reversible, and validate your decision early?`,
+      expectedCriteria: `Articulates risk management, reversible trade-offs, and evidence-driven validation.`,
     },
     {
       questionType: "technical",
       skillTag: skills[2] ?? skills[0],
-      prompt: `[Demo Template] What practices do you rely on to verify correctness, security, and maintainability when working with ${skills[2] ?? skills[0]} in a collaborative team?`,
-      expectedCriteria: `Covers verification, testing, input validation, and collaborative code review practices.`,
+      prompt: `[Demo Scenario · ${difficulty}] During a peer review of a critical change involving ${skills[2] ?? skills[0]}, you spot subtle security and maintainability risks right before release. How would you evaluate severity, verify correctness, and guide the fix constructively?`,
+      expectedCriteria: `Covers verification rigor, security boundaries, and constructive team engineering standards.`,
     },
   ];
 
+  const offset = params.variationOffset ?? 0;
   const out: GeneratedQuestionDraft[] = [];
   for (let i = 0; i < params.questionCount; i++) {
-    out.push(templates[i % templates.length]);
+    out.push(templates[(i + offset) % templates.length]);
   }
   return out;
 }

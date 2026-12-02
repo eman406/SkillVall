@@ -9,15 +9,19 @@ export function InterviewsPage() {
   const [interviews, setInterviews] = useState<Interview[]>([]);
   const [filter, setFilter] = useState<string>("all");
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
   async function load() {
     setLoading(true);
+    setError("");
     try {
       const data = await apiRequest<{ interviews: Interview[] }>(
         "/api/interviews"
       );
       setInterviews(data.interviews);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load interviews.");
     } finally {
       setLoading(false);
     }
@@ -71,7 +75,7 @@ export function InterviewsPage() {
       </div>
 
       {/* Segmented Filter Control */}
-      <div className="inline-flex items-center gap-1 p-1 bg-brand-pale/50 border border-brand-sage/60 rounded-lg">
+      <div className="inline-flex flex-wrap max-w-full items-center gap-1 p-1 bg-brand-pale/50 border border-brand-sage/60 rounded-lg">
         {["all", "draft", "published", "completed"].map((tab) => (
           <button
             key={tab}
@@ -88,9 +92,27 @@ export function InterviewsPage() {
         ))}
       </div>
 
+      {error && (
+        <div className="p-4 rounded-xl bg-brand-terracotta/10 border border-brand-terracotta/30 text-sm text-brand-terracotta flex flex-wrap items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={load}
+            className="px-3 py-1.5 rounded-lg bg-white border border-brand-sage text-xs font-medium text-brand-slate hover:bg-brand-ivory"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {loading ? (
-        <div className="py-12 text-center text-sm text-brand-muted">
-          Loading interviews...
+        <div className="space-y-3">
+          {[1, 2, 3].map((n) => (
+            <div
+              key={n}
+              className="h-24 bg-white border border-brand-sage/50 rounded-xl animate-pulse"
+            />
+          ))}
         </div>
       ) : filtered.length === 0 ? (
         <div className="bg-white border border-brand-sage/60 rounded-xl p-10 text-center space-y-3">
@@ -128,7 +150,11 @@ export function InterviewsPage() {
                     {iv.actualQuestionCount ?? iv.questionCount} questions
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{iv.durationMinutes} min</span>
+                  <span>
+                    {iv.hasTimeLimit === false
+                      ? "Untimed"
+                      : `${iv.durationMinutes} min`}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>{iv.candidateCount ?? 0} candidates</span>
                   <span aria-hidden="true">·</span>
